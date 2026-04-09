@@ -172,6 +172,8 @@ pub struct TranscriptUpdate {
     pub audio_start_time: f64, // Seconds from recording start (e.g., 125.3)
     pub audio_end_time: f64,   // Seconds from recording start (e.g., 128.6)
     pub duration: f64,          // Segment duration in seconds (e.g., 3.3)
+    // Speaker identification: 'mic' for microphone, 'system' for system audio
+    pub speaker: Option<String>,
 }
 
 // NOTE: get_transcript_history and get_recording_meeting_name functions
@@ -234,6 +236,10 @@ pub fn start_transcription_task<R: Runtime>(
 
                     let chunk_timestamp = chunk.timestamp;
                     let chunk_duration = chunk.data.len() as f64 / chunk.sample_rate as f64;
+                    let speaker = match chunk.device_type {
+                        crate::audio::recording_state::DeviceType::Microphone => Some("mic".to_string()),
+                        crate::audio::recording_state::DeviceType::System => Some("system".to_string()),
+                    };
                     let processing_started = Instant::now();
 
                     if !engine_clone.is_model_loaded().await {
@@ -280,6 +286,7 @@ pub fn start_transcription_task<R: Runtime>(
                                         audio_start_time: chunk_timestamp,
                                         audio_end_time: chunk_timestamp + chunk_duration,
                                         duration: chunk_duration,
+                                        speaker,
                                     };
 
                                     if app_clone.emit("transcript-update", &update).is_ok() {
