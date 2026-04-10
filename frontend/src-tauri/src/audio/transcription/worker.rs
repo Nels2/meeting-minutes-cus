@@ -3,7 +3,7 @@
 // Parallel transcription worker pool and chunk processing logic.
 
 use super::engine::TranscriptionEngine;
-use super::provider::TranscriptionError;
+use super::provider::{TranscriptionError, TranscriptResult, TranscriptSegmentResult};
 use crate::audio::AudioChunk;
 use log::{debug, error, info, warn};
 use serde::{Deserialize, Serialize};
@@ -246,13 +246,15 @@ pub fn start_transcription_task<R: Runtime>(
                         stats.record_failure(WorkerFailureCategory::ModelNotLoaded);
                     } else {
                         match transcribe_chunk_with_provider(&engine_clone, chunk, &app_clone).await {
-                            Ok((transcript, confidence_opt, is_partial)) => {
+                            Ok(result) => {
+                                let confidence_opt = result.confidence;
+                                let is_partial = result.is_partial;
                                 if let Some(confidence) = confidence_opt {
                                     stats.confidence_total += confidence as f64;
                                     stats.confidence_count += 1;
                                 }
 
-                                if should_emit_transcript(&transcript) {
+                                if should_emit_transcript(&result.text) || !result.segments.is_empty() {
                                     if SPEECH_DETECTED_EMITTED
                                         .compare_exchange(
                                             false,
@@ -273,35 +275,12 @@ pub fn start_transcription_task<R: Runtime>(
                                         stats.record_failure(WorkerFailureCategory::SpeechDetectedEmit);
                                     }
 
-                                    let sequence_id =
-                                        SEQUENCE_COUNTER.fetch_add(1, Ordering::SeqCst);
-                                    let update = TranscriptUpdate {
-                                        text: transcript,
-                                        timestamp: format_current_timestamp(),
-                                        source: "Audio".to_string(),
-                                        sequence_id,
-                                        chunk_start_time: chunk_timestamp,
-                                        is_partial,
-                                        confidence: confidence_opt.unwrap_or(0.85),
-                                        audio_start_time: chunk_timestamp,
-                                        audio_end_time: chunk_timestamp + chunk_duration,
-                                        duration: chunk_duration,
-                                        speaker,
-                                    };
-
-                                    if app_clone.emit("transcript-update", &update).is_ok() {
-                                        stats.emitted += 1;
-                                        #[cfg(debug_assertions)]
-                                        if should_log_transcript_snippet(stats.emitted) {
-                                            debug!(
-                                                "accepted transcript result #{}: {}",
-                                                stats.emitted,
-                                                crate::utils::log_snippet(&update.text, 200)
-                                            );
-                                        }
+                                    if !result.segments.is_empty() {
+                                        emit_segmented_updates(&app_clone, worker_id, &result.segments, chunk_timestamp, chunk_duration, confidence_opt.unwrap_or(0.85), is_partial, speaker.as_deref());
                                     } else {
-                                        stats.record_failure(WorkerFailureCategory::TranscriptUpdateEmit);
+                                        emit_transcript_update(&app_clone, worker_id, result.text, chunk_timestamp, chunk_timestamp + chunk_duration, confidence_opt.unwrap_or(0.85), is_partial, result.speaker.or(speaker));
                                     }
+                                    stats.emitted += 1;
                                 } else {
                                     stats.empty += 1;
                                 }
@@ -407,13 +386,97 @@ pub fn start_transcription_task<R: Runtime>(
     })
 }
 
+fn emit_segmented_updates<R: Runtime>(
+    app: &AppHandle<R>,
+    worker_id: usize,
+    segments: &[TranscriptSegmentResult],
+    chunk_timestamp: f64,
+    chunk_duration: f64,
+    confidence: f32,
+    is_partial: bool,
+    source_speaker: Option<&str>,
+) {
+    let fallback_end = chunk_timestamp + chunk_duration;
+
+    for (index, segment) in segments.iter().enumerate() {
+        let text = segment.text.trim();
+        if text.is_empty() {
+            continue;
+        }
+
+        let start_offset = segment.start_time.unwrap_or(0.0).clamp(0.0, chunk_duration);
+        let next_start = segments
+            .get(index + 1)
+            .and_then(|next| next.start_time)
+            .map(|value| value.clamp(start_offset, chunk_duration));
+        let end_offset = segment
+            .end_time
+            .or(next_start)
+            .unwrap_or(chunk_duration)
+            .clamp(start_offset, chunk_duration);
+
+        emit_transcript_update(
+            app,
+            worker_id,
+            text.to_string(),
+            chunk_timestamp + start_offset,
+            if end_offset > start_offset {
+                chunk_timestamp + end_offset
+            } else {
+                fallback_end
+            },
+            confidence,
+            is_partial,
+            segment
+                .speaker
+                .clone()
+                .or_else(|| source_speaker.map(|value| value.to_string())),
+        );
+    }
+}
+
+fn emit_transcript_update<R: Runtime>(
+    app: &AppHandle<R>,
+    worker_id: usize,
+    text: String,
+    audio_start_time: f64,
+    audio_end_time: f64,
+    confidence: f32,
+    is_partial: bool,
+    speaker: Option<String>,
+) {
+    let sequence_id = SEQUENCE_COUNTER.fetch_add(1, Ordering::SeqCst);
+    let duration = (audio_end_time - audio_start_time).max(0.0);
+
+    let update = TranscriptUpdate {
+        text,
+        timestamp: format_current_timestamp(),
+        source: "Audio".to_string(),
+        sequence_id,
+        chunk_start_time: audio_start_time,
+        is_partial,
+        confidence,
+        audio_start_time,
+        audio_end_time,
+        duration,
+        speaker,
+    };
+
+    if let Err(e) = app.emit("transcript-update", &update) {
+        error!(
+            "Worker {}: Failed to emit transcript update: {}",
+            worker_id, e
+        );
+    }
+}
+
 /// Transcribe audio chunk using the appropriate provider (Whisper, Parakeet, or trait-based)
 /// Returns: (text, confidence Option, is_partial)
 async fn transcribe_chunk_with_provider<R: Runtime>(
     engine: &TranscriptionEngine,
     chunk: AudioChunk,
     app: &AppHandle<R>,
-) -> std::result::Result<(String, Option<f32>, bool), TranscriptionError> {
+) -> std::result::Result<TranscriptResult, TranscriptionError> {
     let speech_samples = if chunk.sample_rate != 16000 {
         crate::audio::audio_processing::resample_audio(&chunk.data, chunk.sample_rate, 16000)
     } else {
@@ -435,7 +498,7 @@ async fn transcribe_chunk_with_provider<R: Runtime>(
                 .await
             {
                 Ok((text, confidence, is_partial)) => {
-                    Ok((text.trim().to_string(), Some(confidence), is_partial))
+                    Ok(TranscriptResult { text: text.trim().to_string(), confidence: Some(confidence), is_partial, speaker: None, segments: Vec::new() })
                 }
                 Err(error) => {
                     let transcription_error = TranscriptionError::EngineFailed(error.to_string());
@@ -454,7 +517,7 @@ async fn transcribe_chunk_with_provider<R: Runtime>(
         }
         TranscriptionEngine::Parakeet(parakeet_engine) => {
             match parakeet_engine.transcribe_audio(speech_samples).await {
-                Ok(text) => Ok((text.trim().to_string(), None, false)),
+                Ok(text) => Ok(TranscriptResult { text: text.trim().to_string(), confidence: None, is_partial: false, speaker: None, segments: Vec::new() }),
                 Err(error) => {
                     let transcription_error = TranscriptionError::EngineFailed(error.to_string());
                     let _ = app.emit(
@@ -473,11 +536,7 @@ async fn transcribe_chunk_with_provider<R: Runtime>(
         TranscriptionEngine::Provider(provider) => {
             let language = crate::get_language_preference_internal();
             match provider.transcribe(speech_samples, language).await {
-                Ok(result) => Ok((
-                    result.text.trim().to_string(),
-                    result.confidence,
-                    result.is_partial,
-                )),
+                Ok(mut result) => { result.text = result.text.trim().to_string(); Ok(result) },
                 Err(error) => {
                     let _ = app.emit(
                         "transcription-error",
