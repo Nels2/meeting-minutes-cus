@@ -45,6 +45,7 @@ pub mod config;
 pub mod console_utils;
 pub mod database;
 pub mod doodle;
+pub mod deployment_config;
 pub mod groq;
 pub mod meeting_detector;
 pub mod notifications;
