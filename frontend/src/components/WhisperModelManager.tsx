@@ -33,7 +33,6 @@ export function ModelManager({
   const [error, setError] = useState<string | null>(null);
   const [initialized, setInitialized] = useState(false);
   const [downloadingModels, setDownloadingModels] = useState<Set<string>>(new Set());
-  const [cancellingModels, setCancellingModels] = useState<Set<string>>(new Set());
   const [hasUserSelection, setHasUserSelection] = useState(false);
 
   // Refs for stable callbacks
@@ -42,8 +41,6 @@ export function ModelManager({
 
   // Progress throttle map to prevent rapid updates
   const progressThrottleRef = useRef<Map<string, { progress: number; timestamp: number }>>(new Map());
-  const cancellationReconciliationModelsRef = useRef<Set<string>>(new Set());
-  const cancellationReconcileTimersRef = useRef<Map<string, ReturnType<typeof setTimeout>>>(new Map());
 
   // Update refs when props change
   useEffect(() => {
@@ -68,70 +65,6 @@ export function ModelManager({
       localStorage.setItem('downloading-models', JSON.stringify(Array.from(newSet)));
       return newSet;
     });
-  };
-
-  const clearCancellationReconciliation = (modelName: string) => {
-    cancellationReconciliationModelsRef.current.delete(modelName);
-    const timer = cancellationReconcileTimersRef.current.get(modelName);
-    if (timer !== undefined) {
-      clearTimeout(timer);
-      cancellationReconcileTimersRef.current.delete(modelName);
-    }
-    setCancellingModels(prev => {
-      const next = new Set(prev);
-      next.delete(modelName);
-      return next;
-    });
-  };
-
-  const reconcileCancellation = (modelName: string) => {
-    if (cancellationReconciliationModelsRef.current.has(modelName)) return;
-
-    cancellationReconciliationModelsRef.current.add(modelName);
-    setCancellingModels(prev => new Set([...prev, modelName]));
-
-    const scheduleNextCheck = () => {
-      if (!cancellationReconciliationModelsRef.current.has(modelName)) return;
-      const timer = setTimeout(() => {
-        cancellationReconcileTimersRef.current.delete(modelName);
-        void reconcile();
-      }, 1000);
-      cancellationReconcileTimersRef.current.set(modelName, timer);
-    };
-
-    const reconcile = async () => {
-      try {
-        const modelList = await WhisperAPI.getAvailableModels();
-        if (!cancellationReconciliationModelsRef.current.has(modelName)) return;
-
-        const model = modelList.find(candidate => candidate.name === modelName);
-
-        const isStillDownloading = typeof model?.status === 'object' && 'Downloading' in model.status;
-        if (model && !isStillDownloading) {
-          clearCancellationReconciliation(modelName);
-          updateDownloadingModels(prev => {
-            const next = new Set(prev);
-            next.delete(modelName);
-            return next;
-          });
-          setModels(modelList);
-          progressThrottleRef.current.delete(modelName);
-          toast.info(
-            model.status === 'Available'
-              ? `${getDisplayName(modelName)} download completed before cancellation`
-              : `${getDisplayName(modelName)} download cancelled`,
-            { duration: 3000 }
-          );
-          return;
-        }
-      } catch (err) {
-        console.warn('Failed to reconcile pending download cancellation:', err);
-      }
-
-      scheduleNextCheck();
-    };
-
-    void reconcile();
   };
 
   // Initialize models
@@ -163,7 +96,7 @@ export function ModelManager({
               });
               return model;
             } else {
-              return { ...model, status: { Downloading: { progress: 0 } } as ModelStatus };
+              return { ...model, status: { Downloading: 0 } as ModelStatus };
             }
           }
           return model;
@@ -215,7 +148,7 @@ export function ModelManager({
             setModels(prevModels =>
               prevModels.map(model =>
                 model.name === modelName
-                  ? { ...model, status: { Downloading: { progress } } as ModelStatus }
+                  ? { ...model, status: { Downloading: progress } as ModelStatus }
                   : model
               )
             );
@@ -231,8 +164,6 @@ export function ModelManager({
           const model = models.find(m => m.name === modelName);
           const displayName = getDisplayName(modelName);
 
-          clearCancellationReconciliation(modelName);
-
           setModels(prevModels =>
             prevModels.map(model =>
               model.name === modelName
@@ -241,7 +172,7 @@ export function ModelManager({
             )
           );
 
-          updateDownloadingModels(prev => {
+          setDownloadingModels(prev => {
             const newSet = new Set(prev);
             newSet.delete(modelName);
             return newSet;
@@ -272,8 +203,6 @@ export function ModelManager({
           const { modelName, error } = event.payload;
           const displayName = getDisplayName(modelName);
 
-          clearCancellationReconciliation(modelName);
-
           setModels(prevModels =>
             prevModels.map(model =>
               model.name === modelName
@@ -282,7 +211,7 @@ export function ModelManager({
             )
           );
 
-          updateDownloadingModels(prev => {
+          setDownloadingModels(prev => {
             const newSet = new Set(prev);
             newSet.delete(modelName);
             return newSet;
@@ -310,11 +239,6 @@ export function ModelManager({
       if (unlistenProgress) unlistenProgress();
       if (unlistenComplete) unlistenComplete();
       if (unlistenError) unlistenError();
-      for (const timer of cancellationReconcileTimersRef.current.values()) {
-        clearTimeout(timer);
-      }
-      cancellationReconcileTimersRef.current.clear();
-      cancellationReconciliationModelsRef.current.clear();
     };
   }, []); // Empty dependency array - listeners use refs for stable callbacks
 
@@ -334,19 +258,28 @@ export function ModelManager({
     const displayName = getDisplayName(modelName);
 
     try {
-      const outcome = await WhisperAPI.cancelDownload(modelName);
-      if (outcome === 'pending') {
-        reconcileCancellation(modelName);
-        toast.info(`Cancelling ${displayName}...`, {
-          description: 'The download is still shutting down. Retry will be available when cleanup completes.',
-          duration: 4000
-        });
-        return;
-      }
+      await WhisperAPI.cancelDownload(modelName);
 
-      // A worker can finish between the user's click and the cancellation command
-      // acquiring its owner. Reconcile instead of overwriting a valid Available state.
-      reconcileCancellation(modelName);
+      updateDownloadingModels(prev => {
+        const newSet = new Set(prev);
+        newSet.delete(modelName);
+        return newSet;
+      });
+
+      setModels(prevModels =>
+        prevModels.map(model =>
+          model.name === modelName
+            ? { ...model, status: 'Missing' as ModelStatus }
+            : model
+        )
+      );
+
+      // Clean up throttle data
+      progressThrottleRef.current.delete(modelName);
+
+      toast.info(`${displayName} download cancelled`, {
+        duration: 3000
+      });
     } catch (err) {
       console.error('Failed to cancel download:', err);
       toast.error('Failed to cancel download', {
@@ -359,8 +292,6 @@ export function ModelManager({
   const downloadModel = async (modelName: string) => {
     if (downloadingModels.has(modelName)) return;
 
-    clearCancellationReconciliation(modelName);
-
     const displayName = getDisplayName(modelName);
 
     try {
@@ -369,7 +300,7 @@ export function ModelManager({
       setModels(prevModels =>
         prevModels.map(model =>
           model.name === modelName
-            ? { ...model, status: { Downloading: { progress: 0 } } as ModelStatus }
+            ? { ...model, status: { Downloading: 0 } as ModelStatus }
             : model
         )
       );
@@ -505,7 +436,6 @@ export function ModelManager({
               onCancel={() => cancelDownload(model.name)}
               onDelete={() => deleteModel(model.name)}
               isDownloading={downloadingModels.has(model.name)}
-              isCancelling={cancellingModels.has(model.name)}
               displayName={getDisplayName(model.name)}
             />
           );
@@ -536,7 +466,6 @@ export function ModelManager({
                     onCancel={() => cancelDownload(model.name)}
                     onDelete={() => deleteModel(model.name)}
                     isDownloading={downloadingModels.has(model.name)}
-                    isCancelling={cancellingModels.has(model.name)}
                     displayName={getDisplayName(model.name)}
                   />
                 ))}
@@ -570,7 +499,6 @@ interface ModelCardProps {
   onCancel: () => void;
   onDelete: () => void;
   isDownloading: boolean;
-  isCancelling: boolean;
   displayName: string;
 }
 
@@ -583,7 +511,6 @@ function ModelCard({
   onCancel,
   onDelete,
   isDownloading,
-  isCancelling,
   displayName
 }: ModelCardProps) {
   const [isHovered, setIsHovered] = useState(false);
@@ -594,7 +521,7 @@ function ModelCard({
   const isCorrupted = typeof model.status === 'object' && 'Corrupted' in model.status;
   const downloadProgress =
     typeof model.status === 'object' && 'Downloading' in model.status
-      ? model.status.Downloading.progress
+      ? model.status.Downloading
       : null;
 
   return (
@@ -607,10 +534,10 @@ function ModelCard({
       className={`
         relative rounded-lg border-2 transition-all cursor-pointer
         ${isSelected && isAvailable
-          ? 'border-blue-500 bg-blue-50'
+          ? 'border-blue-500 bg-blue-50 dark:bg-blue-950/30'
           : isAvailable
-            ? 'border-gray-200 hover:border-gray-300 bg-white'
-            : 'border-gray-200 bg-gray-50'
+            ? 'border-gray-200 hover:border-gray-300 bg-white dark:border-gray-700 dark:bg-gray-900 dark:hover:border-gray-600'
+            : 'border-gray-200 bg-gray-50 dark:border-gray-800 dark:bg-gray-900/60'
         }
         ${isAvailable ? '' : 'cursor-default'}
       `}
@@ -631,9 +558,9 @@ function ModelCard({
             {/* Model Name and Tagline */}
             <div className="flex items-center gap-2 flex-wrap mb-2">
               <span className="text-2xl">{getModelIcon(model.accuracy)}</span>
-              <h3 className="font-semibold text-gray-900">{displayName}</h3>
-              <span className="text-sm text-gray-500">•</span>
-              <span className="text-sm text-gray-500">{getModelTagline(model.name, model.speed, model.accuracy)}</span>
+              <h3 className="font-semibold text-gray-900 dark:text-gray-100">{displayName}</h3>
+              <span className="text-sm text-gray-500 dark:text-gray-500">•</span>
+              <span className="text-sm text-gray-500 dark:text-gray-400">{getModelTagline(model.name, model.speed, model.accuracy)}</span>
               {isSelected && isAvailable && (
                 <motion.span
                   initial={{ scale: 0 }}
@@ -648,7 +575,7 @@ function ModelCard({
                   ? 'bg-green-100 text-green-700'
                   : getModelPerformanceBadge(model.name).color === 'orange'
                     ? 'bg-orange-100 text-orange-700'
-                    : 'bg-gray-100 text-gray-700'
+                    : 'bg-gray-100 text-gray-700 dark:bg-gray-800 dark:text-gray-300'
                   }`}>
                   {getModelPerformanceBadge(model.name).label}
                 </span>
@@ -656,7 +583,7 @@ function ModelCard({
             </div>
 
             {/* Model Specs */}
-            <div className="flex items-center space-x-4 text-sm text-gray-600 ml-9 mt-1.5">
+            <div className="flex items-center space-x-4 text-sm text-gray-600 dark:text-gray-400 ml-9 mt-1.5">
               <span className="flex items-center space-x-1">
                 <span>📦</span>
                 <span>{formatFileSize(model.size_mb)}</span>
@@ -691,7 +618,7 @@ function ModelCard({
                         e.stopPropagation();
                         onDelete();
                       }}
-                      className="text-gray-400 hover:text-red-600 transition-colors p-1"
+                      className="text-gray-400 hover:text-red-600 dark:text-gray-500 dark:hover:text-red-400 transition-colors p-1"
                       title="Delete model to free up space"
                     >
                       <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
@@ -758,35 +685,25 @@ function ModelCard({
             initial={{ opacity: 0, height: 0 }}
             animate={{ opacity: 1, height: 'auto' }}
             exit={{ opacity: 0, height: 0 }}
-            className="mt-3 pt-3 border-t border-gray-200"
+            className="mt-3 pt-3 border-t border-gray-200 dark:border-gray-800"
           >
             <div className="flex items-center justify-between mb-2">
               <div className="flex items-center gap-2">
-                <span className="text-sm font-medium text-blue-600">
-                  {isCancelling ? 'Cancelling…' : 'Downloading...'}
-                </span>
-                {!isCancelling && (
-                  <span className="text-sm font-semibold text-blue-600">{Math.round(downloadProgress)}%</span>
-                )}
+                <span className="text-sm font-medium text-blue-600">Downloading...</span>
+                <span className="text-sm font-semibold text-blue-600">{Math.round(downloadProgress)}%</span>
               </div>
-              {isCancelling ? (
-                <span className="text-xs text-gray-500 font-medium px-2 py-1">
-                  Cancellation requested
-                </span>
-              ) : (
-                <button
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    onCancel();
-                  }}
-                  className="text-xs text-gray-600 hover:text-red-600 font-medium transition-colors px-2 py-1 rounded hover:bg-red-50"
-                  title="Cancel download"
-                >
-                  Cancel
-                </button>
-              )}
+              <button
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onCancel();
+                }}
+                className="text-xs text-gray-600 hover:text-red-600 dark:text-gray-400 dark:hover:text-red-400 font-medium transition-colors px-2 py-1 rounded hover:bg-red-50 dark:hover:bg-red-950/30"
+                title="Cancel download"
+              >
+                Cancel
+              </button>
             </div>
-            <div className="w-full h-2 bg-gray-200 rounded-full overflow-hidden">
+            <div className="w-full h-2 bg-gray-200 dark:bg-gray-800 rounded-full overflow-hidden">
               <motion.div
                 className="h-full bg-gradient-to-r from-blue-500 to-blue-600 rounded-full"
                 initial={{ width: 0 }}
@@ -794,7 +711,7 @@ function ModelCard({
                 transition={{ duration: 0.3, ease: 'easeOut' }}
               />
             </div>
-            <p className="text-xs text-gray-500 mt-1">
+            <p className="text-xs text-gray-500 dark:text-gray-400 mt-1">
               {model.size_mb ? (
                 <>
                   {formatFileSize(model.size_mb * downloadProgress / 100)} / {formatFileSize(model.size_mb)}

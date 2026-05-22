@@ -1,40 +1,21 @@
 use crate::database::repositories::{
-    meeting::MeetingsRepository,
-    summary::SummaryProcessesRepository, transcript_chunk::TranscriptChunksRepository,
+    meeting::MeetingsRepository, summary::SummaryProcessesRepository,
+    setting::SettingsRepository,
+    transcript_chunk::TranscriptChunksRepository,
 };
 use crate::state::AppState;
+use crate::summary::language_detection::{detect_summary_language, SummaryLanguageDetection};
+use crate::summary::llm_client::{generate_summary, LLMProvider};
 use crate::summary::metadata::{
     read_detected_summary_language_from_metadata, read_summary_language_from_metadata,
     write_detected_summary_language_to_metadata, write_summary_language_to_metadata,
 };
-use crate::summary::language_detection::{
-    detect_summary_language, SummaryLanguageDetection,
-};
-use crate::summary::processor::{clean_llm_markdown_detailed, contains_reasoning_marker};
 use crate::summary::service::SummaryService;
 use log::{error as log_error, info as log_info, warn as log_warn};
-use chrono::{DateTime, Duration, SecondsFormat, Utc};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
-use std::sync::{LazyLock, Mutex};
-use tauri::{AppHandle, Runtime};
+use tauri::{AppHandle, Manager, Runtime};
 
-
-static SUMMARY_START_LOCK: LazyLock<tokio::sync::Mutex<()>> =
-    LazyLock::new(|| tokio::sync::Mutex::new(()));
-static LAST_SUMMARY_START: LazyLock<Mutex<Option<DateTime<Utc>>>> =
-    LazyLock::new(|| Mutex::new(None));
-fn next_summary_start(now: DateTime<Utc>) -> DateTime<Utc> {
-    let mut last = LAST_SUMMARY_START
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let next = match *last {
-        Some(previous) if now <= previous => previous + Duration::nanoseconds(1),
-        _ => now,
-    };
-    *last = Some(next);
-    next
-}
 #[derive(Debug, Serialize, Deserialize)]
 pub struct SummaryResponse {
     pub status: String,
@@ -88,6 +69,41 @@ enum MeetingFolderResolution {
     NoFolder,
 }
 
+#[derive(Debug, Serialize, Deserialize, Clone)]
+pub struct MeetingChatMessage {
+    pub role: String,
+    pub content: String,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct MeetingChatResponse {
+    pub answer: String,
+}
+
+fn truncate_chars(value: &str, max_chars: usize) -> String {
+    if value.chars().count() <= max_chars {
+        return value.to_string();
+    }
+
+    let retained: String = value.chars().take(max_chars).collect();
+    format!(
+        "{}\n\n[Context truncated to {} characters for this request.]",
+        retained, max_chars
+    )
+}
+
+fn summary_value_to_markdown(value: Option<&serde_json::Value>) -> String {
+    let Some(value) = value else {
+        return String::new();
+    };
+
+    if let Some(markdown) = value.get("markdown").and_then(|v| v.as_str()) {
+        return markdown.to_string();
+    }
+
+    value.to_string()
+}
+
 /// Saves a meeting summary (Native SQLx implementation)
 ///
 /// Expected format: { "markdown": "...", "summary_json": [...BlockNote blocks...] }
@@ -103,11 +119,7 @@ pub async fn api_save_meeting_summary<R: Runtime>(
         "api_save_meeting_summary (native) called for meeting_id: {}",
         meeting_id
     );
-    if !summary_is_renderable(&summary) {
-        return Err("Summary contains no visible content or model reasoning markers and was not saved.".into());
-    }
     let pool = state.db_manager.pool();
-
 
     match SummaryProcessesRepository::update_meeting_summary(pool, &meeting_id, &summary).await {
         Ok(true) => {
@@ -246,109 +258,6 @@ async fn resolve_meeting_folder(
     Ok(MeetingFolderResolution::Folder(PathBuf::from(folder_path)))
 }
 
-fn blocknote_has_visible_text(value: &serde_json::Value) -> bool {
-    match value {
-        serde_json::Value::Array(items) => items.iter().any(blocknote_has_visible_text),
-        serde_json::Value::Object(object) => {
-            object
-                .get("text")
-                .and_then(serde_json::Value::as_str)
-                .is_some_and(|text| !text.trim().is_empty())
-                || object
-                    .get("content")
-                    .is_some_and(blocknote_has_visible_text)
-                || object
-                    .get("children")
-                    .is_some_and(blocknote_has_visible_text)
-        }
-        _ => false,
-    }
-}
-
-fn legacy_section_has_visible_text(value: &serde_json::Value) -> bool {
-    value
-        .get("blocks")
-        .and_then(serde_json::Value::as_array)
-        .is_some_and(|blocks| {
-            blocks.iter().any(|block| {
-                block
-                    .get("content")
-                    .and_then(serde_json::Value::as_str)
-                    .is_some_and(|content| !content.trim().is_empty())
-            })
-        })
-}
-
-fn summary_contains_reasoning_marker(value: &serde_json::Value) -> bool {
-    match value {
-        serde_json::Value::Array(items) => items.iter().any(summary_contains_reasoning_marker),
-        serde_json::Value::Object(object) => object.iter().any(|(key, value)| match key.as_str() {
-            "markdown" | "text" | "content" => value
-                .as_str()
-                .is_some_and(contains_reasoning_marker)
-                || value.is_array() && summary_contains_reasoning_marker(value),
-            "summary_json" | "children" => summary_contains_reasoning_marker(value),
-            _ => false,
-        }),
-        _ => false,
-    }
-}
-
-fn summary_is_renderable(value: &serde_json::Value) -> bool {
-    let Some(object) = value.as_object() else {
-        return false;
-    };
-    if summary_contains_reasoning_marker(value) {
-        return false;
-    }
-    if let Some(markdown) = object.get("markdown") {
-        return markdown
-            .as_str()
-            .is_some_and(|markdown| !clean_llm_markdown_detailed(markdown).markdown.is_empty());
-    }
-    if let Some(blocks) = object.get("summary_json") {
-        return blocknote_has_visible_text(blocks);
-    }
-    object
-        .iter()
-        .filter(|(key, _)| !matches!(key.as_str(), "MeetingName" | "_section_order"))
-        .any(|(_, value)| legacy_section_has_visible_text(value))
-}
-
-fn sanitize_markdown_value(value: Option<&mut serde_json::Value>) -> bool {
-    let Some(serde_json::Value::String(markdown)) = value else {
-        return false;
-    };
-    let cleaned = clean_llm_markdown_detailed(markdown);
-    let reasoning_stripped = cleaned.reasoning_stripped;
-    *markdown = cleaned.markdown;
-    reasoning_stripped
-}
-
-fn redact_flagged_reasoning(mut result: serde_json::Value) -> serde_json::Value {
-    let Some(object) = result.as_object_mut() else {
-        return result;
-    };
-    let mut reasoning_stripped = object
-        .get("reasoning_stripped")
-        .and_then(serde_json::Value::as_bool)
-        == Some(true);
-    if reasoning_stripped {
-        object.remove("reasoning");
-    }
-    reasoning_stripped |= sanitize_markdown_value(object.get_mut("markdown"));
-    if let Some(cache) = object
-        .get_mut("english_cache")
-        .and_then(serde_json::Value::as_object_mut)
-    {
-        reasoning_stripped |= sanitize_markdown_value(cache.get_mut("markdown"));
-    }
-    if reasoning_stripped {
-        object.insert("reasoning_stripped".to_string(), serde_json::Value::Bool(true));
-    }
-    result
-}
-
 /// Gets summary status and data (Native SQLx implementation)
 ///
 /// Returns summary status (pending/processing/completed/failed) and parsed result data
@@ -367,14 +276,14 @@ pub async fn api_get_summary<R: Runtime>(
 
     match SummaryProcessesRepository::get_summary_data_for_meeting(pool, &meeting_id).await {
         Ok(Some(process)) => {
-            let mut status = process.status.to_lowercase();
-            let mut error = process.error;
+            let status = process.status.to_lowercase();
+            let error = process.error;
 
-            // Parse result data if it exists (regardless of status) so restored
-            // summaries remain available after cancellation or failure.
-            let mut data = if let Some(result_str) = process.result {
+            // Parse result data if it exists (regardless of status)
+            // This allows displaying restored summaries after cancellation or failure
+            let data = if let Some(result_str) = process.result {
                 match serde_json::from_str::<serde_json::Value>(&result_str) {
-                    Ok(parsed) => Some(redact_flagged_reasoning(parsed)),
+                    Ok(parsed) => Some(parsed),
                     Err(e) => {
                         log_error!("Failed to parse summary result JSON: {}", e);
                         None
@@ -383,14 +292,6 @@ pub async fn api_get_summary<R: Runtime>(
             } else {
                 None
             };
-            if status == "completed" && !data.as_ref().is_some_and(summary_is_renderable) {
-                status = "error".to_string();
-                error = Some(
-                    "Stored summary data is missing or invalid. Generate the summary again."
-                        .to_string(),
-                );
-                data = None;
-            }
 
             // Fetch meeting title from database
             let meeting_name = match MeetingsRepository::get_meeting(pool, &meeting_id).await {
@@ -412,10 +313,8 @@ pub async fn api_get_summary<R: Runtime>(
                 status: status.clone(),
                 meeting_name,
                 meeting_id: meeting_id.clone(),
-                start: process
-                    .start_time
-                    .map(|time| time.to_rfc3339_opts(SecondsFormat::Nanos, true)),
-                end: process.end_time.map(|time| time.to_rfc3339()),
+                start: process.start_time.map(|t| t.to_rfc3339()),
+                end: process.end_time.map(|t| t.to_rfc3339()),
                 data,
                 error,
             };
@@ -492,16 +391,18 @@ pub async fn api_process_transcript<R: Runtime>(
         if t.is_empty() { None } else { Some(t.to_string()) }
     });
 
-    // ponytail: summary starts are rare; use per-meeting locks only if start contention is measured.
-    let _start_guard = SUMMARY_START_LOCK.lock().await;
-    let started_at = next_summary_start(Utc::now());
-    SummaryProcessesRepository::create_or_reset_process(&pool, &m_id, started_at)
+    // Create or reset the process entry in the database
+    SummaryProcessesRepository::create_or_reset_process(&pool, &m_id)
         .await
         .map_err(|e| format!("Failed to initialize process: {}", e))?;
 
+    log_info!("✓ Summary process initialized for meeting_id: {}", &m_id);
+
+    // Save transcript chunks data (matching Python backend behavior)
     let chunk_size = _chunk_size.unwrap_or(40000);
     let overlap = _overlap.unwrap_or(1000);
-    if let Err(error) = TranscriptChunksRepository::save_transcript_data(
+
+    TranscriptChunksRepository::save_transcript_data(
         &pool,
         &m_id,
         &text,
@@ -511,28 +412,17 @@ pub async fn api_process_transcript<R: Runtime>(
         overlap,
     )
     .await
-    {
-        let message = format!("Failed to save transcript data: {}", error);
-        let _ = SummaryProcessesRepository::update_process_failed(
-            &pool,
-            &m_id,
-            started_at,
-            &message,
-        )
-        .await;
-        return Err(message);
-    }
+    .map_err(|e| format!("Failed to save transcript data: {}", e))?;
 
-    let cancellation_token =
-        SummaryService::register_cancellation_token(&m_id, started_at);
+    log_info!("✓ Transcript chunks saved for meeting_id: {}", &m_id);
+
+    // Spawn background task for actual processing
     let meeting_id_clone = m_id.clone();
     tauri::async_runtime::spawn(async move {
         SummaryService::process_transcript_background(
             app,
             pool,
-            meeting_id_clone,
-            started_at,
-            cancellation_token,
+            meeting_id_clone.clone(),
             text,
             model,
             model_name,
@@ -544,10 +434,146 @@ pub async fn api_process_transcript<R: Runtime>(
     });
 
     log_info!("🚀 Background task spawned for meeting_id: {}", &m_id);
+
     Ok(ProcessTranscriptResponse {
         message: "Summary generation started".to_string(),
-        process_id: started_at.to_rfc3339_opts(SecondsFormat::Nanos, true),
+        process_id: m_id,
     })
+}
+
+/// Answers ad-hoc questions about a stored meeting using the configured summary LLM provider.
+#[tauri::command]
+pub async fn api_chat_with_meeting<R: Runtime>(
+    app: AppHandle<R>,
+    state: tauri::State<'_, AppState>,
+    meeting_id: String,
+    question: String,
+    conversation_history: Option<Vec<MeetingChatMessage>>,
+    custom_context: Option<String>,
+) -> Result<MeetingChatResponse, String> {
+    let pool = state.db_manager.pool();
+
+    let meeting = MeetingsRepository::get_meeting_metadata(pool, &meeting_id)
+        .await
+        .map_err(|e| format!("Failed to load meeting metadata: {}", e))?
+        .ok_or_else(|| "Meeting not found".to_string())?;
+
+    let (transcripts, _) = MeetingsRepository::get_meeting_transcripts_paginated(
+        pool,
+        &meeting_id,
+        100_000,
+        0,
+    )
+    .await
+    .map_err(|e| format!("Failed to load meeting transcript: {}", e))?;
+
+    let summary_process = SummaryProcessesRepository::get_summary_data(pool, &meeting_id)
+        .await
+        .map_err(|e| format!("Failed to load meeting summary: {}", e))?;
+
+    let summary_json = summary_process
+        .and_then(|process| process.result)
+        .and_then(|result| serde_json::from_str::<serde_json::Value>(&result).ok());
+
+    let summary_markdown = summary_value_to_markdown(summary_json.as_ref());
+    let transcript_text = transcripts
+        .iter()
+        .map(|transcript| {
+            let speaker = transcript
+                .speaker
+                .as_ref()
+                .map(|s| format!("{}: ", s))
+                .unwrap_or_default();
+            format!("{}{} {}", speaker, transcript.timestamp, transcript.transcript)
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+
+    let config = SettingsRepository::get_model_config(pool)
+        .await
+        .map_err(|e| format!("Failed to load model settings: {}", e))?
+        .ok_or_else(|| "Summary model settings are not configured".to_string())?;
+
+    let provider = LLMProvider::from_str(&config.provider)?;
+    let mut model_name = config.model.clone();
+    let mut api_key = if provider == LLMProvider::Ollama || provider == LLMProvider::BuiltInAI {
+        String::new()
+    } else {
+        SettingsRepository::get_api_key(pool, &config.provider)
+            .await
+            .map_err(|e| format!("Failed to load API key: {}", e))?
+            .unwrap_or_default()
+    };
+
+    let ollama_endpoint = if provider == LLMProvider::Ollama {
+        config.ollama_endpoint
+    } else {
+        None
+    };
+
+    let mut custom_openai_endpoint = None;
+    let mut custom_openai_max_tokens = None;
+    let mut custom_openai_temperature = None;
+    let mut custom_openai_top_p = None;
+
+    if provider == LLMProvider::CustomOpenAI {
+        let custom_config = SettingsRepository::get_custom_openai_config(pool)
+            .await
+            .map_err(|e| format!("Failed to load Custom OpenAI settings: {}", e))?
+            .ok_or_else(|| "Custom OpenAI provider selected but not configured".to_string())?;
+
+        model_name = custom_config.model;
+        api_key = custom_config.api_key.unwrap_or_default();
+        custom_openai_endpoint = Some(custom_config.endpoint);
+        custom_openai_max_tokens = custom_config.max_tokens.map(|tokens| tokens as u32);
+        custom_openai_temperature = custom_config.temperature;
+        custom_openai_top_p = custom_config.top_p;
+    }
+
+    let history = conversation_history
+        .unwrap_or_default()
+        .into_iter()
+        .rev()
+        .take(8)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .map(|message| format!("{}: {}", message.role, message.content))
+        .collect::<Vec<_>>()
+        .join("\n");
+
+    let system_prompt = "You answer questions about one meeting. Use only the supplied meeting context. If the answer is not supported by the transcript, summary, or context, say that the meeting data does not contain that information.";
+    let user_prompt = format!(
+        "Meeting title: {}\nCreated: {}\n\nAdditional context:\n{}\n\nSummary:\n{}\n\nTranscript:\n{}\n\nRecent chat:\n{}\n\nQuestion:\n{}",
+        meeting.title,
+        meeting.created_at.0.to_rfc3339(),
+        custom_context.unwrap_or_default(),
+        truncate_chars(&summary_markdown, 30_000),
+        truncate_chars(&transcript_text, 90_000),
+        truncate_chars(&history, 12_000),
+        question
+    );
+
+    let app_data_dir = app.path().app_data_dir().ok();
+    let client = reqwest::Client::new();
+    let answer = generate_summary(
+        &client,
+        &provider,
+        &model_name,
+        &api_key,
+        system_prompt,
+        &user_prompt,
+        ollama_endpoint.as_deref(),
+        custom_openai_endpoint.as_deref(),
+        custom_openai_max_tokens,
+        custom_openai_temperature,
+        custom_openai_top_p,
+        app_data_dir.as_ref(),
+        None,
+    )
+    .await?;
+
+    Ok(MeetingChatResponse { answer })
 }
 
 /// Cancels an ongoing summary generation process
@@ -559,98 +585,30 @@ pub async fn api_cancel_summary<R: Runtime>(
     _app: AppHandle<R>,
     state: tauri::State<'_, AppState>,
     meeting_id: String,
-    process_id: String,
 ) -> Result<serde_json::Value, String> {
-    let started_at = DateTime::parse_from_rfc3339(&process_id)
-        .map_err(|_| "Invalid summary process ID".to_string())?
-        .with_timezone(&Utc);
     log_info!("api_cancel_summary called for meeting_id: {}", meeting_id);
 
-    let cancellation_requested = SummaryService::cancel_summary(&meeting_id, started_at);
-    let cancelled = if cancellation_requested {
+    // Trigger cancellation via the service
+    let cancelled = SummaryService::cancel_summary(&meeting_id);
+
+    if cancelled {
+        // Update database status to cancelled
         let pool = state.db_manager.pool();
-        match SummaryProcessesRepository::update_process_cancelled(pool, &meeting_id, started_at)
-            .await
-        {
-            Ok(true) => {
-                log_info!("Successfully cancelled summary generation for meeting_id: {}", meeting_id);
-                true
-            }
-            Ok(false) => {
-                log_info!("Summary generation was already terminal for meeting_id: {}", meeting_id);
-                false
-            }
-            Err(error) => {
-                log_error!("Failed to update cancellation status for {}: {}", meeting_id, error);
-                return Err(format!("Failed to update cancellation status: {}", error));
-            }
+        if let Err(e) = SummaryProcessesRepository::update_process_cancelled(pool, &meeting_id).await {
+            log_error!("Failed to update DB status to cancelled for {}: {}", meeting_id, e);
+            return Err(format!("Failed to update cancellation status: {}", e));
         }
+
+        log_info!("Successfully cancelled summary generation for meeting_id: {}", meeting_id);
+        Ok(serde_json::json!({
+            "message": "Summary generation cancelled successfully",
+            "meeting_id": meeting_id,
+        }))
     } else {
-        false
-    };
-
-    Ok(serde_json::json!({
-        "cancelled": cancelled,
-        "message": if cancelled {
-            "Summary generation cancelled successfully"
-        } else if cancellation_requested {
-            "Summary generation was already terminal"
-        } else {
-            "No active summary generation to cancel"
-        },
-        "meeting_id": meeting_id,
-    }))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use serde_json::json;
-
-    #[test]
-    fn redacts_only_flagged_historical_reasoning() {
-        assert_eq!(
-            redact_flagged_reasoning(json!({
-                "reasoning_stripped": true,
-
-                "reasoning": "private",
-                "markdown": "visible",
-            })),
-            json!({"reasoning_stripped": true, "markdown": "visible"})
-        );
-        assert_eq!(
-            redact_flagged_reasoning(json!({"reasoning": "custom", "markdown": "visible"})),
-            json!({"reasoning": "custom", "markdown": "visible"})
-        );
-    }
-
-    #[test]
-    fn summary_start_tokens_are_monotonic_with_identical_clock_inputs() {
-        let first = next_summary_start(Utc::now());
-        assert_eq!(
-            next_summary_start(first),
-            first + Duration::nanoseconds(1)
-        );
-    }
-
-    #[test]
-    fn summary_validation_rejects_blank_and_reasoning_content() {
-        assert!(!summary_is_renderable(&json!({"markdown": "   "})));
-        assert!(!summary_is_renderable(&json!({"markdown": "```\r\n```"})));
-        assert!(!summary_is_renderable(&json!({
-            "summary_json": [{"content": [{"type": "text", "text": "<think>private</think>"}]}]
-        })));
-        assert!(summary_is_renderable(&json!({
-            "summary_json": [{"content": [{"type": "text", "text": "Visible"}]}]
-        })));
-    }
-
-    #[test]
-    fn response_redaction_strips_closed_markdown_envelopes() {
-        let redacted = redact_flagged_reasoning(json!({
-            "markdown": "Visible\n<think>private</think>\nTail"
-        }));
-        assert_eq!(redacted["markdown"], "Visible\n\nTail");
-        assert_eq!(redacted["reasoning_stripped"], true);
+        log_warn!("No active summary generation found for meeting_id: {}", meeting_id);
+        Ok(serde_json::json!({
+            "message": "No active summary generation to cancel",
+            "meeting_id": meeting_id,
+        }))
     }
 }

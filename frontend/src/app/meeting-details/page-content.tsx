@@ -1,14 +1,14 @@
 "use client";
 import { useState, useEffect, useRef } from 'react';
 import { motion } from 'framer-motion';
-import { MeetingSummary, SummaryProcessResponse } from '@/types';
+import { Summary, SummaryResponse } from '@/types';
 import { useSidebar } from '@/components/Sidebar/SidebarProvider';
 import Analytics from '@/lib/analytics';
 import { invoke } from '@tauri-apps/api/core';
 import { toast } from 'sonner';
 import { TranscriptPanel } from '@/components/MeetingDetails/TranscriptPanel';
 import { SummaryPanel } from '@/components/MeetingDetails/SummaryPanel';
-import { MeetingDetailsSplitView, type MeetingDetailsTab } from '@/components/MeetingDetails/MeetingDetailsSplitView';
+import { MeetingChatPanel } from '@/components/MeetingDetails/MeetingChatPanel';
 import { ModelConfig } from '@/components/ModelSettingsModal';
 
 // Custom hooks
@@ -22,7 +22,6 @@ import { useConfig } from '@/contexts/ConfigContext';
 export default function PageContent({
   meeting,
   summaryData,
-  initialSummary,
   shouldAutoGenerate = false,
   onAutoGenerateComplete,
   onMeetingUpdated,
@@ -36,8 +35,7 @@ export default function PageContent({
   onLoadMore,
 }: {
   meeting: any;
-  summaryData: MeetingSummary | null;
-  initialSummary: SummaryProcessResponse | null;
+  summaryData: Summary | null;
   shouldAutoGenerate?: boolean;
   onAutoGenerateComplete?: () => void;
   onMeetingUpdated?: () => Promise<void>;
@@ -58,20 +56,17 @@ export default function PageContent({
 
   // State
   const [customPrompt, setCustomPrompt] = useState<string>('');
-  const isRecording = false;
-  const [activeTab, setActiveTab] = useState<MeetingDetailsTab>('transcript');
+  const [isRecording] = useState(false);
+  const [summaryResponse] = useState<SummaryResponse | null>(null);
 
   // Ref to store the modal open function from SummaryGeneratorButtonGroup
   const openModelSettingsRef = useRef<(() => void) | null>(null);
-  const autoSwitchedSummaryMeetingIdsRef = useRef(new Set<string>());
-  const manuallySelectedTabMeetingIdsRef = useRef(new Set<string>());
-  const autoGenerationStartedMeetingIdRef = useRef<string | null>(null);
 
   // Sidebar context
   const { serverAddress } = useSidebar();
 
   // Get model config from ConfigContext
-  const { modelConfig, setModelConfig, isModelConfigLoading } = useConfig();
+  const { modelConfig, setModelConfig } = useConfig();
 
   // Custom hooks
   const meetingData = useMeetingData({ meeting, summaryData, onMeetingUpdated });
@@ -117,11 +112,10 @@ export default function PageContent({
   };
 
   const summaryGeneration = useSummaryGeneration({
-    initialSummary,
     meeting,
     transcripts: meetingData.transcripts,
     modelConfig: modelConfig,
-    isModelConfigLoading,
+    isModelConfigLoading: false, // ConfigContext loads on mount
     selectedTemplate: templates.selectedTemplate,
     onMeetingUpdated,
     updateMeetingTitle: meetingData.updateMeetingTitle,
@@ -135,6 +129,7 @@ export default function PageContent({
     meetingTitle: meetingData.meetingTitle,
     aiSummary: meetingData.aiSummary,
     blockNoteSummaryRef: meetingData.blockNoteSummaryRef,
+    customPrompt,
   });
 
   const meetingOperations = useMeetingOperations({
@@ -147,111 +142,104 @@ export default function PageContent({
   }, []);
 
   useEffect(() => {
-    if (
-      (meetingData.aiSummary || summaryGeneration.summaryStatus === 'completed')
-      && !autoSwitchedSummaryMeetingIdsRef.current.has(meeting.id)
-      && !manuallySelectedTabMeetingIdsRef.current.has(meeting.id)
-    ) {
-      autoSwitchedSummaryMeetingIdsRef.current.add(meeting.id);
-      setActiveTab('summary');
-    }
-  }, [meeting.id, meetingData.aiSummary, summaryGeneration.summaryStatus]);
+    if (typeof window === 'undefined') return;
+    const pendingContext = sessionStorage.getItem('pendingCalendarContext');
+    if (!pendingContext) return;
 
-  // Auto-generate only after the model configuration has settled.
+    setCustomPrompt((current) => current.trim() ? current : pendingContext);
+    sessionStorage.removeItem('pendingCalendarContext');
+  }, [meeting.id]);
+
+  // Auto-generate summary when flag is set
   useEffect(() => {
-    if (
-      !shouldAutoGenerate
-      || summaryGeneration.summaryStatus !== 'idle'
-      || isModelConfigLoading
-      || meetingData.transcripts.length === 0
-      || autoGenerationStartedMeetingIdRef.current === meeting.id
-    ) {
-      return;
-    }
+    let cancelled = false;
 
-    autoGenerationStartedMeetingIdRef.current = meeting.id;
-    console.log(`🤖 Auto-generating summary with ${modelConfig.provider}/${modelConfig.model}...`);
-    onAutoGenerateComplete?.();
-    void summaryGeneration.handleGenerateSummary('');
-  }, [
-    shouldAutoGenerate,
-    meeting.id,
-    meetingData.transcripts.length,
-    isModelConfigLoading,
-    modelConfig.provider,
-    modelConfig.model,
-    summaryGeneration.handleGenerateSummary,
-    summaryGeneration.summaryStatus,
-    onAutoGenerateComplete,
-  ]);
+    const autoGenerate = async () => {
+      if (shouldAutoGenerate && meetingData.transcripts.length > 0 && !cancelled) {
+        console.log(`🤖 Auto-generating summary with ${modelConfig.provider}/${modelConfig.model}...`);
+        await summaryGeneration.handleGenerateSummary('');
+
+        // Notify parent that auto-generation is complete (only if not cancelled)
+        if (onAutoGenerateComplete && !cancelled) {
+          onAutoGenerateComplete();
+        }
+      }
+    };
+
+    autoGenerate();
+
+    // Cleanup: cancel if component unmounts or meeting changes
+    return () => {
+      cancelled = true;
+    };
+  }, [shouldAutoGenerate, meeting.id]); // Re-run if meeting changes
 
   return (
     <motion.div
       initial={{ opacity: 0, y: 20 }}
       animate={{ opacity: 1, y: 0 }}
       transition={{ duration: 0.3, ease: 'easeOut' }}
-      className="flex flex-col h-screen min-w-0 bg-gray-50"
+      className="flex flex-col h-screen bg-gray-50 dark:bg-gray-950"
     >
-      <div className="flex flex-1 min-w-0 overflow-hidden">
-        <MeetingDetailsSplitView
-          activeTab={activeTab}
-          onTabChange={(tab) => {
-            manuallySelectedTabMeetingIdsRef.current.add(meeting.id);
-            setActiveTab(tab);
-          }}
-          transcript={
-            <TranscriptPanel
-              transcripts={meetingData.transcripts}
-              customPrompt={customPrompt}
-              onPromptChange={setCustomPrompt}
-              onCopyTranscript={copyOperations.handleCopyTranscript}
-              onOpenMeetingFolder={meetingOperations.handleOpenMeetingFolder}
-              isRecording={isRecording}
-              disableAutoScroll={true}
-              usePagination={true}
-              segments={segments}
-              hasMore={hasMore}
-              isLoadingMore={isLoadingMore}
-              totalCount={totalCount}
-              loadedCount={loadedCount}
-              onLoadMore={onLoadMore}
-              meetingId={meeting.id}
-              meetingFolderPath={meeting.folder_path}
-              onRefetchTranscripts={onRefetchTranscripts}
-            />
-          }
-          summary={
-            <SummaryPanel
-              meeting={meeting}
-              meetingTitle={meetingData.meetingTitle}
-              summaryRef={meetingData.blockNoteSummaryRef}
-              isSaving={meetingData.isSaving}
-              isSummaryDirty={meetingData.isSummaryDirty}
-              onSaveAll={meetingData.saveAllChanges}
-              onCopySummary={copyOperations.handleCopySummary}
-              aiSummary={meetingData.aiSummary}
-              summaryStatus={summaryGeneration.summaryStatus}
-              transcripts={meetingData.transcripts}
-              modelConfig={modelConfig}
-              setModelConfig={setModelConfig}
-              onSaveModelConfig={handleSaveModelConfig}
-              onGenerateSummary={summaryGeneration.handleGenerateSummary}
-              onStopGeneration={summaryGeneration.handleStopGeneration}
-              customPrompt={customPrompt}
-              onSaveSummary={meetingData.handleSaveSummary}
-              onSummaryChange={meetingData.handleSummaryChange}
-              onDirtyChange={meetingData.setIsSummaryDirty}
-              summaryError={summaryGeneration.summaryError}
-              onRegenerateSummary={summaryGeneration.handleRegenerateSummary}
-              getSummaryStatusMessage={summaryGeneration.getSummaryStatusMessage}
-              availableTemplates={templates.availableTemplates}
-              selectedTemplate={templates.selectedTemplate}
-              onTemplateSelect={templates.handleTemplateSelection}
-              isModelConfigLoading={isModelConfigLoading}
-              onOpenModelSettings={handleRegisterModalOpen}
-            />
-          }
+      <div className="flex flex-1 overflow-hidden">
+        <TranscriptPanel
+          transcripts={meetingData.transcripts}
+          customPrompt={customPrompt}
+          onPromptChange={setCustomPrompt}
+          onCopyTranscript={copyOperations.handleCopyTranscript}
+          onOpenMeetingFolder={meetingOperations.handleOpenMeetingFolder}
+          onExportMeeting={copyOperations.handleExportMeeting}
+          isRecording={isRecording}
+          disableAutoScroll={true}
+          // Pagination props for efficient loading
+          usePagination={true}
+          segments={segments}
+          hasMore={hasMore}
+          isLoadingMore={isLoadingMore}
+          totalCount={totalCount}
+          loadedCount={loadedCount}
+          onLoadMore={onLoadMore}
+          // Retranscription props
+          meetingId={meeting.id}
+          meetingFolderPath={meeting.folder_path}
+          onRefetchTranscripts={onRefetchTranscripts}
         />
+        <SummaryPanel
+          meeting={meeting}
+          meetingTitle={meetingData.meetingTitle}
+          onTitleChange={meetingData.handleTitleChange}
+          isEditingTitle={meetingData.isEditingTitle}
+          onStartEditTitle={() => meetingData.setIsEditingTitle(true)}
+          onFinishEditTitle={() => meetingData.setIsEditingTitle(false)}
+          isTitleDirty={meetingData.isTitleDirty}
+          summaryRef={meetingData.blockNoteSummaryRef}
+          isSaving={meetingData.isSaving}
+          onSaveAll={meetingData.saveAllChanges}
+          onCopySummary={copyOperations.handleCopySummary}
+          onOpenFolder={meetingOperations.handleOpenMeetingFolder}
+          aiSummary={meetingData.aiSummary}
+          summaryStatus={summaryGeneration.summaryStatus}
+          transcripts={meetingData.transcripts}
+          modelConfig={modelConfig}
+          setModelConfig={setModelConfig}
+          onSaveModelConfig={handleSaveModelConfig}
+          onGenerateSummary={summaryGeneration.handleGenerateSummary}
+          onStopGeneration={summaryGeneration.handleStopGeneration}
+          customPrompt={customPrompt}
+          summaryResponse={summaryResponse}
+          onSaveSummary={meetingData.handleSaveSummary}
+          onSummaryChange={meetingData.handleSummaryChange}
+          onDirtyChange={meetingData.setIsSummaryDirty}
+          summaryError={summaryGeneration.summaryError}
+          onRegenerateSummary={summaryGeneration.handleRegenerateSummary}
+          getSummaryStatusMessage={summaryGeneration.getSummaryStatusMessage}
+          availableTemplates={templates.availableTemplates}
+          selectedTemplate={templates.selectedTemplate}
+          onTemplateSelect={templates.handleTemplateSelection}
+          isModelConfigLoading={false}
+          onOpenModelSettings={handleRegisterModalOpen}
+        />
+        <MeetingChatPanel meetingId={meeting.id} customContext={customPrompt} />
       </div>
     </motion.div>
   );

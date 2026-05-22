@@ -1,4 +1,4 @@
-import { useState, useEffect, useCallback, useRef } from 'react';
+import { useState, useEffect, useCallback } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { useTranscripts } from '@/contexts/TranscriptContext';
 import { useSidebar } from '@/components/Sidebar/SidebarProvider';
@@ -7,26 +7,23 @@ import { useRecordingState, RecordingStatus } from '@/contexts/RecordingStateCon
 import { recordingService } from '@/services/recordingService';
 import Analytics from '@/lib/analytics';
 import { showRecordingNotification } from '@/lib/recordingNotification';
-import {
-  getProviderCommands,
-  hasDownloadingModel,
-  type ModelWithStatus,
-} from '@/lib/transcription-model-readiness';
 import { toast } from 'sonner';
 
-const TRANSCRIPTION_RUNTIME_START_ERROR_CODE = 'TRANSCRIPTION_RUNTIME_INITIALIZATION_FAILED';
-const TRANSCRIPTION_RUNTIME_USER_MESSAGE = 'Speech recognition could not initialize. Restart Meetily. If the problem continues, repair or reinstall the app.';
-
-const isTranscriptionRuntimeStartError = (error: unknown) =>
-  String(error) === TRANSCRIPTION_RUNTIME_START_ERROR_CODE;
-
 interface UseRecordingStartReturn {
-  handleRecordingStart: () => Promise<void>;
+  handleRecordingStart: (options?: RecordingStartOptions) => Promise<void>;
   isAutoStarting: boolean;
 }
 
-interface TranscriptConfig {
-  provider?: string;
+interface RecordingStartOptions {
+  meetingName?: string;
+  customContext?: string;
+  source?: string;
+}
+
+interface O365CalendarEvent {
+  title: string;
+  start: string;
+  end: string;
 }
 
 /**
@@ -47,10 +44,6 @@ export function useRecordingStart(
 ): UseRecordingStartReturn {
   const [isAutoStarting, setIsAutoStarting] = useState(false);
 
-  // Synchronous latch: a rapid double-click re-enters handleRecordingStart
-  // before any state update lands, so an async/state guard can't stop it.
-  const isStartingRef = useRef(false);
-
   const { clearTranscripts, setMeetingTitle } = useTranscripts();
   const { setIsMeetingActive } = useSidebar();
   const { selectedDevices } = useConfig();
@@ -68,88 +61,96 @@ export function useRecordingStart(
     return `Meeting ${day}_${month}_${year}_${hours}_${minutes}_${seconds}`;
   }, []);
 
-  const getTranscriptionProvider = useCallback(async (): Promise<string> => {
+  const resolveCalendarRecordingOptions = useCallback(async (options?: RecordingStartOptions): Promise<RecordingStartOptions> => {
+    if (options?.meetingName || options?.customContext) {
+      return options;
+    }
+
     try {
-      const config = await invoke<TranscriptConfig | null>('api_get_transcript_config');
-      return config?.provider || 'parakeet';
+      const event = await invoke<O365CalendarEvent | null>('calendar_get_current_o365_event');
+      if (!event) return options || {};
+
+      const context = await invoke<string>('calendar_build_event_context', { event });
+      return {
+        ...options,
+        meetingName: event.title,
+        customContext: context,
+        source: options?.source || 'o365_calendar_auto_match',
+      };
     } catch (error) {
-      console.error('Failed to load transcription provider:', error);
-      return 'parakeet';
+      console.debug('No O365 calendar event matched this recording start:', error);
+      return options || {};
     }
   }, []);
 
-  // Check the selected local transcription provider, not a hardcoded engine.
-  const checkTranscriptionModelReady = useCallback(async (): Promise<boolean> => {
+  const storePendingCalendarContext = useCallback((customContext?: string) => {
+    if (typeof window !== 'undefined' && customContext?.trim()) {
+      sessionStorage.setItem('pendingCalendarContext', customContext);
+    }
+  }, []);
+
+  // Check if Parakeet transcription model is ready
+  const checkParakeetReady = useCallback(async (): Promise<boolean> => {
     try {
-      const provider = await getTranscriptionProvider();
-      const commands = getProviderCommands(provider);
-
-      if (commands) {
-        await invoke(commands.initialize);
-        return await invoke<boolean>(commands.hasAvailableModels);
-      }
-
-      console.error(`Unsupported transcription provider: ${provider}`);
-      return false;
+      await invoke('parakeet_init');
+      const hasModels = await invoke<boolean>('parakeet_has_available_models');
+      return hasModels;
     } catch (error) {
-      console.error('Failed to check transcription model status:', error);
+      console.error('Failed to check Parakeet status:', error);
       return false;
     }
-  }, [getTranscriptionProvider]);
+  }, []);
 
-  // Check download status for the selected local transcription provider.
+  // Check if any model is currently downloading
   const checkIfModelDownloading = useCallback(async (): Promise<boolean> => {
     try {
-      const provider = await getTranscriptionProvider();
-      const commands = getProviderCommands(provider);
-      if (!commands) return false;
-
-      const models = await invoke<ModelWithStatus[]>(commands.getAvailableModels);
-      return hasDownloadingModel(models);
+      const models = await invoke<any[]>('parakeet_get_available_models');
+      const isDownloading = models.some(m =>
+        m.status && (
+          typeof m.status === 'object'
+            ? 'Downloading' in m.status
+            : m.status === 'Downloading'
+        )
+      );
+      return isDownloading;
     } catch (error) {
       console.error('Failed to check model download status:', error);
       return false; // Default to not downloading (will show error + modal)
     }
-  }, [getTranscriptionProvider]);
-
-  // The Rust recording command validates the same provider again before capture.
-  const checkModelReady = checkTranscriptionModelReady;
+  }, []);
 
   // Handle manual recording start (from button click)
-  const handleRecordingStart = useCallback(async () => {
-    if (isStartingRef.current) {
-      console.log('handleRecordingStart ignored - start already in progress');
-      return;
-    }
-    isStartingRef.current = true;
+  const handleRecordingStart = useCallback(async (options?: RecordingStartOptions) => {
     try {
-      console.log('handleRecordingStart called - checking selected transcription model status');
+      console.log('handleRecordingStart called - checking Parakeet model status');
 
-      // Check the selected transcription model before starting.
-      const modelReady = await checkModelReady();
-      if (!modelReady) {
+      // Check if Parakeet transcription model is ready before starting
+      const parakeetReady = await checkParakeetReady();
+      if (!parakeetReady) {
         const isDownloading = await checkIfModelDownloading();
         if (isDownloading) {
           toast.info('Model download in progress', {
             description: 'Please wait for the transcription model to finish downloading before recording.',
             duration: 5000,
           });
-          Analytics.trackButtonClick('start_recording_blocked_downloading', 'home_page');
+          Analytics.trackButtonClick('start_recording_blocked_downloading', options?.source || 'home_page');
         } else {
           toast.error('Transcription model not ready', {
             description: 'Please download a transcription model before recording.',
             duration: 5000,
           });
           showModal?.('modelSelector', 'Transcription model setup required');
-          Analytics.trackButtonClick('start_recording_blocked_missing', 'home_page');
+          Analytics.trackButtonClick('start_recording_blocked_missing', options?.source || 'home_page');
         }
         setStatus(RecordingStatus.IDLE);
         return;
       }
 
-      console.log('Selected transcription model ready - setting up meeting title and state');
+      console.log('Parakeet ready - setting up meeting title and state');
 
-      const randomTitle = generateMeetingTitle();
+      const resolvedOptions = await resolveCalendarRecordingOptions(options);
+      const randomTitle = resolvedOptions.meetingName || generateMeetingTitle();
+      storePendingCalendarContext(resolvedOptions.customContext);
       setMeetingTitle(randomTitle);
 
       // Set STARTING status before initiating backend recording
@@ -170,42 +171,19 @@ export function useRecordingStart(
       setIsRecording(true); // This will also update the sidebar via the useEffect
       clearTranscripts(); // Clear previous transcripts when starting new recording
       setIsMeetingActive(true);
-      Analytics.trackButtonClick('start_recording', 'home_page');
+      Analytics.trackButtonClick('start_recording', resolvedOptions.source || options?.source || 'home_page');
 
       // Show recording notification if enabled
       await showRecordingNotification();
     } catch (error) {
       console.error('Failed to start recording:', error);
-      const errorMsg = error instanceof Error ? error.message : String(error);
-
-      // A racing second start that lost to a live recording must not clobber
-      // the running recording's state. The winning start is live, so reflect
-      // RECORDING here — leaving STARTING latched would keep the Stop button
-      // disabled forever, since it's gated on isStartingRecording.
-      if (errorMsg.includes('already in progress')) {
-        console.warn('Start rejected because recording is already active - leaving live recording state untouched');
-        setStatus(RecordingStatus.RECORDING);
-        Analytics.trackButtonClick('start_recording_error', 'home_page');
-        return;
-      }
-
-      const isRuntimeError = isTranscriptionRuntimeStartError(error);
-      if (errorMsg.includes('Recording start timed out')) {
-        toast.error('Recording start timed out — please try again');
-      }
-
-      setStatus(RecordingStatus.ERROR, isRuntimeError
-        ? TRANSCRIPTION_RUNTIME_USER_MESSAGE
-        : errorMsg);
+      setStatus(RecordingStatus.ERROR, error instanceof Error ? error.message : 'Failed to start recording');
       setIsRecording(false); // Reset state on error
-      Analytics.trackButtonClick('start_recording_error', 'home_page');
-      if (isRuntimeError) return;
+      Analytics.trackButtonClick('start_recording_error', options?.source || 'home_page');
       // Re-throw so RecordingControls can handle device-specific errors
       throw error;
-    } finally {
-      isStartingRef.current = false;
     }
-  }, [generateMeetingTitle, setMeetingTitle, setIsRecording, clearTranscripts, setIsMeetingActive, checkModelReady, checkIfModelDownloading, selectedDevices, showModal, setStatus]);
+  }, [generateMeetingTitle, setMeetingTitle, setIsRecording, clearTranscripts, setIsMeetingActive, checkParakeetReady, checkIfModelDownloading, selectedDevices, showModal, setStatus, resolveCalendarRecordingOptions, storePendingCalendarContext]);
 
   // Check for autoStartRecording flag and start recording automatically
   useEffect(() => {
@@ -216,10 +194,20 @@ export function useRecordingStart(
           console.log('Auto-starting recording from navigation...');
           setIsAutoStarting(true);
           sessionStorage.removeItem('autoStartRecording'); // Clear the flag
+          const pendingOptionsRaw = sessionStorage.getItem('pendingRecordingOptions');
+          let pendingOptions: RecordingStartOptions | undefined;
+          if (pendingOptionsRaw) {
+            try {
+              pendingOptions = JSON.parse(pendingOptionsRaw) as RecordingStartOptions;
+            } catch (error) {
+              console.warn('Ignoring invalid pending recording options:', error);
+            }
+          }
+          sessionStorage.removeItem('pendingRecordingOptions');
 
-          // Check the selected transcription model before starting.
-          const modelReady = await checkModelReady();
-          if (!modelReady) {
+          // Check if Parakeet transcription model is ready before starting
+          const parakeetReady = await checkParakeetReady();
+          if (!parakeetReady) {
             const isDownloading = await checkIfModelDownloading();
             if (isDownloading) {
               toast.info('Model download in progress', {
@@ -243,7 +231,12 @@ export function useRecordingStart(
           // Start the actual backend recording
           try {
             // Generate meeting title
-            const generatedMeetingTitle = generateMeetingTitle();
+            const resolvedOptions = await resolveCalendarRecordingOptions({
+              ...pendingOptions,
+              source: pendingOptions?.source || 'sidebar_auto',
+            });
+            const generatedMeetingTitle = resolvedOptions.meetingName || generateMeetingTitle();
+            storePendingCalendarContext(resolvedOptions.customContext);
 
             // Set STARTING status before initiating backend recording
             setStatus(RecordingStatus.STARTING, 'Initializing recording...');
@@ -262,25 +255,14 @@ export function useRecordingStart(
             setIsRecording(true);
             clearTranscripts();
             setIsMeetingActive(true);
-            Analytics.trackButtonClick('start_recording', 'sidebar_auto');
+            Analytics.trackButtonClick('start_recording', resolvedOptions.source || 'sidebar_auto');
 
             // Show recording notification if enabled
             await showRecordingNotification();
           } catch (error) {
             console.error('Failed to auto-start recording:', error);
-            const errorMsg = error instanceof Error ? error.message : String(error);
-            if (errorMsg.includes('already in progress')) {
-              // Benign race — another start won and is live; skip ERROR/alert.
-              setStatus(RecordingStatus.RECORDING);
-            } else {
-              const isRuntimeError = isTranscriptionRuntimeStartError(error);
-              setStatus(RecordingStatus.ERROR, isRuntimeError
-                ? TRANSCRIPTION_RUNTIME_USER_MESSAGE
-                : errorMsg);
-              if (!isRuntimeError) {
-                alert(`Failed to start recording.\n\n${errorMsg}`);
-              }
-            }
+            setStatus(RecordingStatus.ERROR, error instanceof Error ? error.message : 'Failed to auto-start recording');
+            alert('Failed to start recording. Check console for details.');
             Analytics.trackButtonClick('start_recording_error', 'sidebar_auto');
           } finally {
             setIsAutoStarting(false);
@@ -299,40 +281,44 @@ export function useRecordingStart(
     setIsRecording,
     clearTranscripts,
     setIsMeetingActive,
-    checkModelReady,
+    checkParakeetReady,
     checkIfModelDownloading,
     showModal,
     setStatus,
+    resolveCalendarRecordingOptions,
+    storePendingCalendarContext,
   ]);
 
   // Listen for direct recording trigger from sidebar when already on home page
   useEffect(() => {
-    const handleDirectStart = async () => {
+    const handleDirectStart = async (event: Event) => {
       if (isRecording || isAutoStarting) {
         console.log('Recording already in progress, ignoring direct start event');
         return;
       }
 
-      console.log('Direct start from sidebar - checking selected transcription model status');
+      const detail = (event as CustomEvent<RecordingStartOptions>).detail;
+      const source = detail?.source || 'sidebar_direct';
+      console.log('Direct start from sidebar - checking Parakeet model status');
       setIsAutoStarting(true);
 
-      // Check the selected transcription model before starting.
-      const modelReady = await checkModelReady();
-      if (!modelReady) {
+      // Check if Parakeet transcription model is ready before starting
+      const parakeetReady = await checkParakeetReady();
+      if (!parakeetReady) {
         const isDownloading = await checkIfModelDownloading();
         if (isDownloading) {
           toast.info('Model download in progress', {
             description: 'Please wait for the transcription model to finish downloading before recording.',
             duration: 5000,
           });
-          Analytics.trackButtonClick('start_recording_blocked_downloading', 'sidebar_direct');
+          Analytics.trackButtonClick('start_recording_blocked_downloading', source);
         } else {
           toast.error('Transcription model not ready', {
             description: 'Please download a transcription model before recording.',
             duration: 5000,
           });
           showModal?.('modelSelector', 'Transcription model setup required');
-          Analytics.trackButtonClick('start_recording_blocked_missing', 'sidebar_direct');
+          Analytics.trackButtonClick('start_recording_blocked_missing', source);
         }
         setStatus(RecordingStatus.IDLE);
         setIsAutoStarting(false);
@@ -341,7 +327,9 @@ export function useRecordingStart(
 
       try {
         // Generate meeting title
-        const generatedMeetingTitle = generateMeetingTitle();
+        const resolvedOptions = await resolveCalendarRecordingOptions(detail);
+        const generatedMeetingTitle = resolvedOptions.meetingName || generateMeetingTitle();
+        storePendingCalendarContext(resolvedOptions.customContext);
 
         // Set STARTING status before initiating backend recording
         setStatus(RecordingStatus.STARTING, 'Initializing recording...');
@@ -360,26 +348,15 @@ export function useRecordingStart(
         setIsRecording(true);
         clearTranscripts();
         setIsMeetingActive(true);
-        Analytics.trackButtonClick('start_recording', 'sidebar_direct');
+        Analytics.trackButtonClick('start_recording', resolvedOptions.source || source);
 
         // Show recording notification if enabled
         await showRecordingNotification();
       } catch (error) {
         console.error('Failed to start recording from sidebar:', error);
-        const errorMsg = error instanceof Error ? error.message : String(error);
-        if (errorMsg.includes('already in progress')) {
-          // Benign race — another start won and is live; skip ERROR/alert.
-          setStatus(RecordingStatus.RECORDING);
-        } else {
-          const isRuntimeError = isTranscriptionRuntimeStartError(error);
-          setStatus(RecordingStatus.ERROR, isRuntimeError
-            ? TRANSCRIPTION_RUNTIME_USER_MESSAGE
-            : errorMsg);
-          if (!isRuntimeError) {
-            alert(`Failed to start recording.\n\n${errorMsg}`);
-          }
-        }
-        Analytics.trackButtonClick('start_recording_error', 'sidebar_direct');
+        setStatus(RecordingStatus.ERROR, error instanceof Error ? error.message : 'Failed to start recording from sidebar');
+        alert('Failed to start recording. Check console for details.');
+        Analytics.trackButtonClick('start_recording_error', source);
       } finally {
         setIsAutoStarting(false);
       }
@@ -399,10 +376,12 @@ export function useRecordingStart(
     setIsRecording,
     clearTranscripts,
     setIsMeetingActive,
-    checkModelReady,
+    checkParakeetReady,
     checkIfModelDownloading,
     showModal,
     setStatus,
+    resolveCalendarRecordingOptions,
+    storePendingCalendarContext,
   ]);
 
   return {
