@@ -18,7 +18,6 @@
                 "preventOverflow": true,
                 "resizable": true,
                 "fullscreen": false,
-                "theme": "Light",
                 "decorations": true
             }
         ],
