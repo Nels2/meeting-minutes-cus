@@ -4,6 +4,7 @@
 
 use super::engine::TranscriptionEngine;
 use super::provider::{TranscriptionError, TranscriptResult, TranscriptSegmentResult};
+use super::TranscriptionRequestMetadata;
 use crate::audio::AudioChunk;
 use log::{debug, error, info, warn};
 use serde::{Deserialize, Serialize};
@@ -535,7 +536,12 @@ async fn transcribe_chunk_with_provider<R: Runtime>(
         }
         TranscriptionEngine::Provider(provider) => {
             let language = crate::get_language_preference_internal();
-            match provider.transcribe(speech_samples, language).await {
+            let metadata = TranscriptionRequestMetadata {
+                meeting_id: None,
+                chunk_index: Some(chunk.chunk_id),
+                chunk_start_seconds: Some(chunk.timestamp),
+            };
+            match provider.transcribe_with_metadata(speech_samples, language, Some(metadata)).await {
                 Ok(mut result) => { result.text = result.text.trim().to_string(); Ok(result) },
                 Err(error) => {
                     let _ = app.emit(

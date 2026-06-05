@@ -104,6 +104,8 @@ pub struct TranscriptConfig {
     pub model: String,
     #[serde(rename = "apiKey")]
     pub api_key: Option<String>,
+    #[serde(rename = "vadPreprocessingEnabled")]
+    pub vad_preprocessing_enabled: bool,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -112,6 +114,8 @@ pub struct SaveTranscriptConfigRequest {
     pub model: String,
     #[serde(rename = "apiKey")]
     pub api_key: Option<String>,
+    #[serde(rename = "vadPreprocessingEnabled")]
+    pub vad_preprocessing_enabled: Option<bool>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -652,6 +656,7 @@ pub async fn api_get_transcript_config<R: Runtime>(
                         provider: config.provider,
                         model: config.model,
                         api_key,
+                        vad_preprocessing_enabled: config.vad_preprocessing_enabled,
                     }))
                 }
                 Err(e) => {
@@ -670,6 +675,7 @@ pub async fn api_get_transcript_config<R: Runtime>(
                 provider: "parakeet".to_string(),
                 model: crate::config::DEFAULT_PARAKEET_MODEL.to_string(),
                 api_key: None,
+                vad_preprocessing_enabled: true,
             }))
         }
         Err(e) => {
@@ -686,6 +692,7 @@ pub async fn api_save_transcript_config<R: Runtime>(
     provider: String,
     model: String,
     api_key: Option<String>,
+    vad_preprocessing_enabled: Option<bool>,
     _auth_token: Option<String>,
 ) -> Result<serde_json::Value, String> {
     log_info!(
@@ -695,7 +702,14 @@ pub async fn api_save_transcript_config<R: Runtime>(
     );
     let pool = state.db_manager.pool();
 
-    if let Err(e) = SettingsRepository::save_transcript_config(pool, &provider, &model).await {
+    if let Err(e) = SettingsRepository::save_transcript_config(
+        pool,
+        &provider,
+        &model,
+        vad_preprocessing_enabled,
+    )
+    .await
+    {
         log_error!("Failed to save transcript config: {}", e);
         return Err(e.to_string());
     }
@@ -849,7 +863,10 @@ pub async fn api_get_meeting_metadata<R: Runtime>(
     meeting_id: String,
     state: tauri::State<'_, AppState>,
 ) -> Result<MeetingMetadata, String> {
-    log_info!("api_get_meeting_metadata called for meeting_id: {}", meeting_id);
+    log_info!(
+        "api_get_meeting_metadata called for meeting_id: {}",
+        meeting_id
+    );
 
     let pool = state.db_manager.pool();
 
@@ -893,7 +910,9 @@ pub async fn api_get_meeting_transcripts<R: Runtime>(
 
     let pool = state.db_manager.pool();
 
-    match MeetingsRepository::get_meeting_transcripts_paginated(pool, &meeting_id, limit, offset).await {
+    match MeetingsRepository::get_meeting_transcripts_paginated(pool, &meeting_id, limit, offset)
+        .await
+    {
         Ok((transcripts, total_count)) => {
             log_info!(
                 "Successfully retrieved {} transcripts for meeting {} (total: {})",
@@ -925,7 +944,11 @@ pub async fn api_get_meeting_transcripts<R: Runtime>(
             })
         }
         Err(e) => {
-            log_error!("Error retrieving transcripts for meeting {}: {}", meeting_id, e);
+            log_error!(
+                "Error retrieving transcripts for meeting {}: {}",
+                meeting_id,
+                e
+            );
             Err(format!("Failed to retrieve transcripts: {}", e))
         }
     }
@@ -984,7 +1007,10 @@ pub async fn api_save_transcript<R: Runtime>(
         .collect::<Result<Vec<_>, _>>()
         .map_err(|e| {
             log_error!("Failed to parse transcript segments: {}", e);
-            format!("Invalid transcript data format: {}. Please check the data structure.", e)
+            format!(
+                "Invalid transcript data format: {}. Please check the data structure.",
+                e
+            )
         })?;
 
 
@@ -1248,6 +1274,7 @@ pub async fn api_save_custom_openai_config<R: Runtime>(
         top_p,
         transcription_api: None,
         transcription_prompt: None,
+        send_chunk_metadata_fields: false,
     };
 
     let pool = state.db_manager.pool();
@@ -1314,6 +1341,7 @@ pub async fn api_save_transcript_custom_openai_config<R: Runtime>(
     top_p: Option<f32>,
     transcription_api: Option<String>,
     transcription_prompt: Option<String>,
+    send_chunk_metadata_fields: Option<bool>,
 ) -> Result<serde_json::Value, String> {
     log_info!(
         "api_save_transcript_custom_openai_config called: endpoint='{}', model='{}'",
@@ -1357,11 +1385,7 @@ pub async fn api_save_transcript_custom_openai_config<R: Runtime>(
     let transcription_api = match transcription_api_raw.as_str() {
         "audio" => "audio".to_string(),
         "chat" | "vision" | "chat-vision" | "chat/vision" => "chat".to_string(),
-        _ => {
-            return Err(
-                "Transcription API must be 'audio' or 'chat' (chat/vision)".to_string(),
-            )
-        }
+        _ => return Err("Transcription API must be 'audio' or 'chat' (chat/vision)".to_string()),
     };
 
     let config = CustomOpenAIConfig {
@@ -1376,6 +1400,7 @@ pub async fn api_save_transcript_custom_openai_config<R: Runtime>(
             .as_deref()
             .map(|v| v.trim().to_string())
             .filter(|v| !v.is_empty()),
+        send_chunk_metadata_fields: send_chunk_metadata_fields.unwrap_or(false),
     };
 
     let pool = state.db_manager.pool();
@@ -1425,10 +1450,7 @@ pub async fn api_get_transcript_custom_openai_config<R: Runtime>(
             Ok(config)
         }
         Err(e) => {
-            log_error!(
-                "❌ Failed to get transcript custom OpenAI config: {}",
-                e
-            );
+            log_error!("❌ Failed to get transcript custom OpenAI config: {}", e);
             Err(format!(
                 "Failed to get transcript custom OpenAI configuration: {}",
                 e
@@ -1476,6 +1498,7 @@ pub async fn api_test_transcript_custom_openai_chat<R: Runtime>(
                 Some(trimmed)
             }
         }),
+        false,
     );
 
     let result = provider
