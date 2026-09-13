@@ -315,7 +315,6 @@ pub async fn get_or_init_transcription_engine<R: Runtime>(
                 model_name,
                 custom_config.transcription_api,
                 custom_config.transcription_prompt,
-                custom_config.send_chunk_metadata_fields,
             );
 
             Ok(TranscriptionEngine::Provider(Arc::new(provider)))

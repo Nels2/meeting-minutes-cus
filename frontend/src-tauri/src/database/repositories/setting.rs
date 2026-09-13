@@ -563,32 +563,4 @@ mod tests {
         assert!(!config.vad_preprocessing_enabled);
     }
 
-    #[tokio::test]
-    async fn test_save_transcript_custom_openai_config_preserves_chunk_metadata_toggle() {
-        let pool = SqlitePool::connect("sqlite::memory:").await.unwrap();
-        create_legacy_transcript_settings_table(&pool).await;
-
-        let config = CustomOpenAIConfig {
-            endpoint: "http://localhost:8000/v1".to_string(),
-            api_key: None,
-            model: "whisper-1".to_string(),
-            max_tokens: None,
-            temperature: None,
-            top_p: None,
-            transcription_api: Some("audio".to_string()),
-            transcription_prompt: None,
-            send_chunk_metadata_fields: true,
-        };
-
-        SettingsRepository::save_transcript_custom_openai_config(&pool, &config)
-            .await
-            .unwrap();
-
-        let saved = SettingsRepository::get_transcript_custom_openai_config(&pool)
-            .await
-            .unwrap()
-            .unwrap();
-
-        assert!(saved.send_chunk_metadata_fields);
-    }
 }

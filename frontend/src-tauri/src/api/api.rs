@@ -1274,7 +1274,6 @@ pub async fn api_save_custom_openai_config<R: Runtime>(
         top_p,
         transcription_api: None,
         transcription_prompt: None,
-        send_chunk_metadata_fields: false,
     };
 
     let pool = state.db_manager.pool();
@@ -1341,7 +1340,6 @@ pub async fn api_save_transcript_custom_openai_config<R: Runtime>(
     top_p: Option<f32>,
     transcription_api: Option<String>,
     transcription_prompt: Option<String>,
-    send_chunk_metadata_fields: Option<bool>,
 ) -> Result<serde_json::Value, String> {
     log_info!(
         "api_save_transcript_custom_openai_config called: endpoint='{}', model='{}'",
@@ -1400,7 +1398,6 @@ pub async fn api_save_transcript_custom_openai_config<R: Runtime>(
             .as_deref()
             .map(|v| v.trim().to_string())
             .filter(|v| !v.is_empty()),
-        send_chunk_metadata_fields: send_chunk_metadata_fields.unwrap_or(false),
     };
 
     let pool = state.db_manager.pool();
@@ -1498,7 +1495,6 @@ pub async fn api_test_transcript_custom_openai_chat<R: Runtime>(
                 Some(trimmed)
             }
         }),
-        false,
     );
 
     let result = provider

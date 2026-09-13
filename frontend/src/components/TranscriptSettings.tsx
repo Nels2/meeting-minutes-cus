@@ -36,7 +36,6 @@ export function TranscriptSettings({ transcriptModelConfig, setTranscriptModelCo
     const [customOpenAIEndpoint, setCustomOpenAIEndpoint] = useState<string>('');
     const [customOpenAITranscriptionApi, setCustomOpenAITranscriptionApi] = useState<string>('audio');
     const [customOpenAITranscriptionPrompt, setCustomOpenAITranscriptionPrompt] = useState<string>('');
-    const [sendChunkMetadataFields, setSendChunkMetadataFields] = useState<boolean>(false);
     const [isTestingChat, setIsTestingChat] = useState<boolean>(false);
 
     // Sync uiProvider when backend config changes (e.g., after model selection or initial load)
@@ -81,7 +80,6 @@ export function TranscriptSettings({ transcriptModelConfig, setTranscriptModelCo
                 }
                 setCustomOpenAITranscriptionApi(config.transcriptionApi || 'audio');
                 setCustomOpenAITranscriptionPrompt(config.transcriptionPrompt || '');
-                setSendChunkMetadataFields(Boolean(config.sendChunkMetadataFields));
                 const modelValue = transcriptModelConfig.model?.trim()
                     ? transcriptModelConfig.model
                     : (config.model || 'whisper-1');
@@ -174,7 +172,6 @@ export function TranscriptSettings({ transcriptModelConfig, setTranscriptModelCo
                 topP: null,
                 transcriptionApi: customOpenAITranscriptionApi,
                 transcriptionPrompt: customOpenAITranscriptionPrompt.trim() || null,
-                sendChunkMetadataFields,
             });
 
             await invoke('api_save_transcript_config', {
@@ -360,22 +357,6 @@ export function TranscriptSettings({ transcriptModelConfig, setTranscriptModelCo
                                         value={customOpenAITranscriptionPrompt}
                                         onChange={(e) => setCustomOpenAITranscriptionPrompt(e.target.value)}
                                         placeholder="Leave empty to use the default JSON prompt (key: text)."
-                                    />
-                                </div>
-                            )}
-                            {customOpenAITranscriptionApi === 'audio' && (
-                                <div className="flex items-start justify-between gap-4 rounded-lg border border-gray-200 p-3 dark:border-gray-800">
-                                    <div className="space-y-1">
-                                        <Label className="text-sm font-medium text-gray-700 dark:text-gray-300">
-                                            Send chunk metadata fields
-                                        </Label>
-                                        <p className="text-xs text-gray-500 dark:text-gray-400">
-                                            Add meeting_id, chunk_index, and chunk_start_seconds to chunked transcription form data.
-                                        </p>
-                                    </div>
-                                    <Switch
-                                        checked={sendChunkMetadataFields}
-                                        onCheckedChange={setSendChunkMetadataFields}
                                     />
                                 </div>
                             )}

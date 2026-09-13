@@ -4,7 +4,6 @@ use crate::api::TranscriptSegment;
 use crate::audio::decoder::{decode_audio_file, decode_audio_file_with_progress};
 use crate::audio::transcription::{
     get_or_init_transcription_engine, CustomOpenAIProvider, TranscriptResult, TranscriptionEngine,
-    TranscriptionRequestMetadata,
 };
 use crate::audio::vad::get_speech_chunks_with_progress;
 use crate::config::{DEFAULT_PARAKEET_MODEL, DEFAULT_WHISPER_MODEL};
@@ -613,11 +612,6 @@ async fn run_import<R: Runtime>(
             segment.samples.clone(),
             language.clone(),
             i,
-            Some(TranscriptionRequestMetadata {
-                meeting_id: Some(meeting_id.clone()),
-                chunk_index: Some(i as u64),
-                chunk_start_seconds: Some(segment.start_timestamp_ms / 1000.0),
-            }),
         )
         .await?;
 
@@ -821,7 +815,6 @@ async fn get_import_transcription_engine<R: Runtime>(
                     model_name,
                     custom_config.transcription_api,
                     custom_config.transcription_prompt,
-                    custom_config.send_chunk_metadata_fields,
                 ),
             )))
         }
@@ -937,7 +930,6 @@ async fn transcribe_import_segment(
     samples: Vec<f32>,
     language: Option<String>,
     segment_index: usize,
-    metadata: Option<TranscriptionRequestMetadata>,
 ) -> Result<TranscriptResult> {
     match engine {
         TranscriptionEngine::Whisper(whisper_engine) => {
@@ -979,7 +971,7 @@ async fn transcribe_import_segment(
             })
         }
         TranscriptionEngine::Provider(provider) => provider
-            .transcribe_with_metadata(samples, language, metadata)
+            .transcribe(samples, language)
             .await
             .map_err(|e| {
                 anyhow!(

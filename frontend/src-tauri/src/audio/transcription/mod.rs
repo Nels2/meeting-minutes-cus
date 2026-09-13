@@ -17,7 +17,7 @@ pub use engine::{
 };
 pub use parakeet_provider::ParakeetProvider;
 pub use provider::{
-    TranscriptResult, TranscriptionError, TranscriptionProvider, TranscriptionRequestMetadata,
+    TranscriptResult, TranscriptionError, TranscriptionProvider,
 };
 pub use whisper_provider::WhisperProvider;
 pub use worker::{reset_speech_detected_flag, start_transcription_task, TranscriptUpdate};

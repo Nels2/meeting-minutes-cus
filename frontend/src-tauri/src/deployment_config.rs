@@ -339,10 +339,6 @@ async fn apply_summary(pool: &SqlitePool, config: &SummaryDeploymentConfig) -> R
                     .or_else(|| existing_custom.as_ref().and_then(|cfg| cfg.top_p)),
                 transcription_api: None,
                 transcription_prompt: None,
-                send_chunk_metadata_fields: existing_custom
-                    .as_ref()
-                    .map(|cfg| cfg.send_chunk_metadata_fields)
-                    .unwrap_or(false),
             },
         )
         .await
@@ -470,10 +466,6 @@ async fn apply_transcription(
                             .and_then(|cfg| cfg.transcription_prompt.clone())
                     },
                 ),
-                send_chunk_metadata_fields: existing_custom
-                    .as_ref()
-                    .map(|cfg| cfg.send_chunk_metadata_fields)
-                    .unwrap_or(false),
             },
         )
         .await
