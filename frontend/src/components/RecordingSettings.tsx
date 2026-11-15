@@ -135,7 +135,6 @@ export function RecordingSettings({ onSave }: RecordingSettingsProps) {
       await invoke('set_recording_preferences', { preferences: prefs });
       const saved = await invoke<RecordingPreferences>('get_recording_preferences');
       setPreferences(saved);
-      setSelectedDevices({ micDevice: saved.preferred_mic_device, systemDevice: saved.preferred_system_device });
       onSave?.(saved);
 
       // Show success toast with device details
