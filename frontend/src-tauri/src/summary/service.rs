@@ -18,7 +18,7 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
-use tauri::{AppHandle, Manager};
+use tauri::{AppHandle, Emitter, Manager};
 use tokio_util::sync::CancellationToken;
 use log::{error, info, warn};
 
@@ -395,7 +395,7 @@ impl SummaryService {
         };
 
         // Get CustomOpenAI config if provider is CustomOpenAI
-        let (custom_openai_endpoint, custom_openai_api_key, custom_openai_max_tokens, custom_openai_temperature, custom_openai_top_p) =
+        let (custom_openai_endpoint, custom_openai_api_key, custom_openai_max_tokens, custom_openai_temperature, custom_openai_top_p, stream_final_summary) =
             if provider == LLMProvider::CustomOpenAI {
                 match SettingsRepository::get_custom_openai_config(&pool).await {
                     Ok(Some(config)) => {
@@ -409,6 +409,7 @@ impl SummaryService {
                             config.max_tokens.map(|t| t as u32),
                             config.temperature,
                             config.top_p,
+                            config.stream_summary,
                         )
                     }
                     Ok(None) => {
@@ -423,7 +424,7 @@ impl SummaryService {
                     }
                 }
             } else {
-                (None, None, None, None, None)
+                (None, None, None, None, None, false)
             };
 
         // For CustomOpenAI, use its API key (if any) instead of the empty string
@@ -548,6 +549,17 @@ impl SummaryService {
         };
 
         let client = reqwest::Client::new();
+        let stream_process_id = started_at.to_rfc3339_opts(chrono::SecondsFormat::Nanos, true);
+        let stream_app = _app.clone();
+        let stream_meeting_id = meeting_id.clone();
+        let on_stream_delta: Arc<dyn Fn(String) + Send + Sync> = Arc::new(move |delta| {
+            let _ = stream_app.emit("summary-stream-update", serde_json::json!({
+                "meetingId": stream_meeting_id.clone(),
+                "processId": stream_process_id.clone(),
+                "delta": delta,
+                "terminal": false,
+            }));
+        });
         let result = generate_meeting_summary(
             &client,
             &provider,
@@ -568,6 +580,8 @@ impl SummaryService {
             summary_language.as_deref(),
             detected_summary_language.as_deref(),
             cached_english.as_deref(),
+            stream_final_summary,
+            Some(on_stream_delta),
         )
         .await;
 
@@ -618,6 +632,12 @@ impl SummaryService {
                             }
                         }
                         info!("Summary saved successfully for meeting_id: {}", meeting_id);
+                        let _ = _app.emit("summary-stream-update", serde_json::json!({
+                            "meetingId": meeting_id,
+                            "processId": started_at.to_rfc3339_opts(chrono::SecondsFormat::Nanos, true),
+                            "delta": "",
+                            "terminal": true,
+                        }));
                     }
                     Ok(false) => warn!("Skipped stale summary completion for meeting_id: {}", meeting_id),
                     Err(error) => error!(
@@ -644,6 +664,13 @@ impl SummaryService {
             }
             Err(error) => {
                 Self::update_process_failed(&pool, &meeting_id, started_at, &error).await;
+                let _ = _app.emit("summary-stream-update", serde_json::json!({
+                    "meetingId": meeting_id,
+                    "processId": started_at.to_rfc3339_opts(chrono::SecondsFormat::Nanos, true),
+                    "delta": "",
+                    "terminal": true,
+                    "error": error,
+                }));
             }
         }
         Self::cleanup_cancellation_token(&meeting_id, started_at);

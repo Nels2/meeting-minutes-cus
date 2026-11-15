@@ -19,7 +19,7 @@ export function SummaryUpdaterButtonGroup({
   onCopy,
 }: SummaryUpdaterButtonGroupProps) {
   return (
-    <ButtonGroup>
+    <ButtonGroup className="flex-wrap">
       {/* Save button */}
       <Button
         variant="outline"
@@ -35,12 +35,12 @@ export function SummaryUpdaterButtonGroup({
         {isSaving ? (
           <>
             <Loader2 className="animate-spin" />
-            <span className="hidden @[40rem]:inline">Saving...</span>
+            <span>Saving...</span>
           </>
         ) : (
           <>
             <Save />
-            <span className="hidden @[40rem]:inline">Save</span>
+            <span>Save</span>
           </>
         )}
       </Button>
@@ -57,7 +57,7 @@ export function SummaryUpdaterButtonGroup({
         className="cursor-pointer"
       >
         <Copy />
-        <span className="hidden @[40rem]:inline">Copy</span>
+        <span>Copy</span>
       </Button>
 
     </ButtonGroup>

@@ -25,6 +25,7 @@ export interface ModelConfig {
   maxTokens?: number | null;
   temperature?: number | null;
   topP?: number | null;
+  streamSummary?: boolean;
 }
 
 export interface CustomOpenAIConfig {
@@ -34,6 +35,7 @@ export interface CustomOpenAIConfig {
   maxTokens: number | null;
   temperature: number | null;
   topP: number | null;
+  streamSummary?: boolean;
   transcriptionApi?: string | null;
   transcriptionPrompt?: string | null;
 }

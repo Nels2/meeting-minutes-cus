@@ -100,7 +100,7 @@ export function ParakeetModelManager({
             setModels(prevModels =>
               prevModels.map(model =>
                 model.name === modelName
-                  ? { ...model, status: { Downloading: progress } as ModelStatus }
+                  ? { ...model, status: { Downloading: { progress } } }
                   : model
               )
             );
@@ -255,7 +255,7 @@ export function ParakeetModelManager({
       setModels(prevModels =>
         prevModels.map(model =>
           model.name === modelName
-            ? { ...model, status: { Downloading: 0 } as ModelStatus }
+            ? { ...model, status: { Downloading: { progress: 0 } } }
             : model
         )
       );
@@ -590,7 +590,7 @@ function ModelCard({
             <div className="flex items-center justify-between mb-2">
               <div className="flex items-center gap-2">
                 <span className="text-sm font-medium text-blue-600">Downloading...</span>
-                <span className="text-sm font-semibold text-blue-600">{Math.round(downloadProgress)}%</span>
+                <span className="text-sm font-semibold text-blue-600">{Math.round(downloadProgress.progress)}%</span>
               </div>
               <button
                 onClick={(e) => {
@@ -607,14 +607,14 @@ function ModelCard({
               <motion.div
                 className="h-full bg-gradient-to-r from-blue-500 to-blue-600 rounded-full"
                 initial={{ width: 0 }}
-                animate={{ width: `${downloadProgress}%` }}
+                animate={{ width: `${downloadProgress.progress}%` }}
                 transition={{ duration: 0.3, ease: 'easeOut' }}
               />
             </div>
             <p className="text-xs text-gray-500 dark:text-gray-400 mt-1">
               {model.size_mb ? (
                 <>
-                  {formatFileSize(model.size_mb * downloadProgress / 100)} / {formatFileSize(model.size_mb)}
+                  {formatFileSize(model.size_mb * downloadProgress.progress / 100)} / {formatFileSize(model.size_mb)}
                 </>
               ) : (
                 'Downloading...'

@@ -47,8 +47,8 @@ export function TranscriptButtonGroup({
   }, [onRefetchTranscripts]);
 
   return (
-    <div className="flex items-center justify-center w-full gap-2">
-      <ButtonGroup>
+    <div className="flex w-full flex-wrap items-center gap-2">
+      <ButtonGroup className="flex-wrap">
         <Button
           variant="outline"
           size="sm"
@@ -60,7 +60,7 @@ export function TranscriptButtonGroup({
           title={transcriptCount === 0 ? 'No transcript available' : 'Copy Transcript'}
         >
           <Copy />
-          <span className="hidden lg:inline">Copy</span>
+          <span>Copy</span>
         </Button>
 
         <Button
@@ -74,7 +74,7 @@ export function TranscriptButtonGroup({
           title="Open Recording Folder"
         >
           <FolderOpen className="xl:mr-2" size={18} />
-          <span className="hidden lg:inline">Recording</span>
+          <span>Folder</span>
         </Button>
 
         <DropdownMenu>
@@ -86,7 +86,7 @@ export function TranscriptButtonGroup({
               title={transcriptCount === 0 ? 'No meeting content available' : 'Export Meeting'}
             >
               <Download className="xl:mr-2" size={18} />
-              <span className="hidden lg:inline">Export</span>
+              <span>Export</span>
             </Button>
           </DropdownMenuTrigger>
           <DropdownMenuContent align="center">
@@ -117,7 +117,7 @@ export function TranscriptButtonGroup({
             title="Retranscribe to enhance your recorded audio"
           >
             <RefreshCw className="xl:mr-2" size={18} />
-            <span className="hidden lg:inline">Enhance</span>
+            <span>Enhance</span>
           </Button>
         )}
       </ButtonGroup>

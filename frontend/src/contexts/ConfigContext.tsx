@@ -258,6 +258,7 @@ export function ConfigProvider({ children }: { children: ReactNode }) {
                   maxTokens: customConfig.maxTokens,
                   temperature: customConfig.temperature,
                   topP: customConfig.topP,
+                  streamSummary: customConfig.streamSummary || false,
                 }));
 
                 // Seed per-provider model cache from DB

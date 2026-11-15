@@ -63,7 +63,7 @@ export function MeetingChatPanel({ meetingId, customContext }: MeetingChatPanelP
   };
 
   return (
-    <aside className="hidden xl:flex w-80 border-l border-gray-200 dark:border-gray-800 bg-white dark:bg-gray-950 flex-col shrink-0">
+    <aside className="flex min-h-0 min-w-0 flex-1 flex-col bg-white dark:bg-gray-950">
       <div className="px-4 py-3 border-b border-gray-200 dark:border-gray-800">
         <h2 className="text-sm font-semibold text-gray-900 dark:text-gray-100">Chat</h2>
       </div>

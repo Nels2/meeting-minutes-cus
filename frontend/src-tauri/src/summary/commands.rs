@@ -11,6 +11,7 @@ use crate::summary::metadata::{
     write_detected_summary_language_to_metadata, write_summary_language_to_metadata,
 };
 use crate::summary::service::SummaryService;
+use chrono::{DateTime, SecondsFormat, Utc};
 use log::{error as log_error, info as log_info, warn as log_warn};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
@@ -32,6 +33,14 @@ pub struct SummaryResponse {
 pub struct ProcessTranscriptResponse {
     pub message: String,
     pub process_id: String,
+}
+
+/// Canonical identifier for one summary-generation attempt.
+///
+/// This value crosses the Tauri API boundary and is compared verbatim by the
+/// frontend polling guard, so every endpoint must use the same formatter.
+fn summary_process_id(started_at: DateTime<Utc>) -> String {
+    started_at.to_rfc3339_opts(SecondsFormat::Nanos, true)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -313,7 +322,7 @@ pub async fn api_get_summary<R: Runtime>(
                 status: status.clone(),
                 meeting_name,
                 meeting_id: meeting_id.clone(),
-                start: process.start_time.map(|t| t.to_rfc3339()),
+                start: process.start_time.map(summary_process_id),
                 end: process.end_time.map(|t| t.to_rfc3339()),
                 data,
                 error,
@@ -392,7 +401,10 @@ pub async fn api_process_transcript<R: Runtime>(
     });
 
     // Create or reset the process entry in the database
-    SummaryProcessesRepository::create_or_reset_process(&pool, &m_id)
+    let started_at = Utc::now();
+    let cancellation_token = SummaryService::register_cancellation_token(&m_id, started_at);
+
+    SummaryProcessesRepository::create_or_reset_process(&pool, &m_id, started_at)
         .await
         .map_err(|e| format!("Failed to initialize process: {}", e))?;
 
@@ -423,6 +435,8 @@ pub async fn api_process_transcript<R: Runtime>(
             app,
             pool,
             meeting_id_clone.clone(),
+            started_at,
+            cancellation_token,
             text,
             model,
             model_name,
@@ -437,7 +451,10 @@ pub async fn api_process_transcript<R: Runtime>(
 
     Ok(ProcessTranscriptResponse {
         message: "Summary generation started".to_string(),
-        process_id: m_id,
+        // The frontend uses this value to associate polling and cancellation with
+        // this exact attempt. It must match `api_get_summary`'s `start` field,
+        // not the meeting ID.
+        process_id: summary_process_id(started_at),
     })
 }
 
@@ -573,7 +590,9 @@ pub async fn api_chat_with_meeting<R: Runtime>(
     )
     .await?;
 
-    Ok(MeetingChatResponse { answer })
+    Ok(MeetingChatResponse {
+        answer: answer.content,
+    })
 }
 
 /// Cancels an ongoing summary generation process
@@ -585,30 +604,60 @@ pub async fn api_cancel_summary<R: Runtime>(
     _app: AppHandle<R>,
     state: tauri::State<'_, AppState>,
     meeting_id: String,
+    process_id: String,
 ) -> Result<serde_json::Value, String> {
+    let started_at = DateTime::parse_from_rfc3339(&process_id)
+        .map_err(|_| "Invalid summary process ID".to_string())?
+        .with_timezone(&Utc);
     log_info!("api_cancel_summary called for meeting_id: {}", meeting_id);
 
-    // Trigger cancellation via the service
-    let cancelled = SummaryService::cancel_summary(&meeting_id);
-
-    if cancelled {
-        // Update database status to cancelled
+    // Trigger cancellation for this exact generation attempt.
+    let cancellation_requested = SummaryService::cancel_summary(&meeting_id, started_at);
+    let cancelled = if cancellation_requested {
         let pool = state.db_manager.pool();
-        if let Err(e) = SummaryProcessesRepository::update_process_cancelled(pool, &meeting_id).await {
-            log_error!("Failed to update DB status to cancelled for {}: {}", meeting_id, e);
-            return Err(format!("Failed to update cancellation status: {}", e));
+        match SummaryProcessesRepository::update_process_cancelled(pool, &meeting_id, started_at).await {
+            Ok(true) => {
+                log_info!("Successfully cancelled summary generation for meeting_id: {}", meeting_id);
+                true
+            }
+            Ok(false) => false,
+            Err(error) => {
+                log_error!("Failed to update cancellation status for {}: {}", meeting_id, error);
+                return Err(format!("Failed to update cancellation status: {}", error));
+            }
         }
-
-        log_info!("Successfully cancelled summary generation for meeting_id: {}", meeting_id);
-        Ok(serde_json::json!({
-            "message": "Summary generation cancelled successfully",
-            "meeting_id": meeting_id,
-        }))
     } else {
-        log_warn!("No active summary generation found for meeting_id: {}", meeting_id);
-        Ok(serde_json::json!({
-            "message": "No active summary generation to cancel",
-            "meeting_id": meeting_id,
-        }))
+        false
+    };
+
+    Ok(serde_json::json!({
+        "cancelled": cancelled,
+        "message": if cancelled {
+            "Summary generation cancelled successfully"
+        } else if cancellation_requested {
+            "Summary generation was already terminal"
+        } else {
+            "No active summary generation to cancel"
+        },
+        "meeting_id": meeting_id,
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn summary_process_id_keeps_trailing_fractional_second_zeroes() {
+        let started_at = DateTime::parse_from_rfc3339("2026-09-15T12:34:56.123400000Z")
+            .unwrap()
+            .with_timezone(&Utc);
+
+        // `to_rfc3339()` would shorten this to `.123400Z`, causing the
+        // frontend's exact process-ID guard to discard the completed result.
+        assert_eq!(
+            summary_process_id(started_at),
+            "2026-09-15T12:34:56.123400000Z"
+        );
     }
 }

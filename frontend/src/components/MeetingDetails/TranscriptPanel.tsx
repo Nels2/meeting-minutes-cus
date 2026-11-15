@@ -69,9 +69,10 @@ export function TranscriptPanel({
   }, [transcripts, usePagination, segments]);
 
   return (
-    <div className="hidden md:flex md:w-1/4 lg:w-1/3 min-w-0 border-r border-gray-200 dark:border-gray-800 bg-white dark:bg-gray-950 flex-col relative shrink-0">
+    <section className="flex min-h-0 min-w-0 flex-1 flex-col bg-white dark:bg-gray-950">
       {/* Title area */}
-      <div className="p-4 border-b border-gray-200 dark:border-gray-800">
+      <div className="space-y-3 p-4 border-b border-gray-200 dark:border-gray-800">
+        <h2 className="text-sm font-semibold text-gray-900 dark:text-gray-100">Transcript</h2>
         <TranscriptButtonGroup
           transcriptCount={usePagination ? (totalCount ?? convertedSegments.length) : (transcripts?.length || 0)}
           onCopyTranscript={onCopyTranscript}
@@ -113,6 +114,6 @@ export function TranscriptPanel({
           />
         </div>
       )}
-    </div>
+    </section>
   );
 }

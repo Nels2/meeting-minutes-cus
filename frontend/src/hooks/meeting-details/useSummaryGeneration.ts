@@ -9,6 +9,7 @@ import {
 import { ModelConfig } from '@/components/ModelSettingsModal';
 import { useSidebar } from '@/components/Sidebar/SidebarProvider';
 import { invoke as invokeTauri } from '@tauri-apps/api/core';
+import { listen } from '@tauri-apps/api/event';
 import { toast } from 'sonner';
 import Analytics from '@/lib/analytics';
 
@@ -56,6 +57,13 @@ async function resolveSummaryLanguage(
 
 type SummaryStatus = 'idle' | 'processing' | 'summarizing' | 'regenerating' | 'completed' | 'error';
 
+interface SummaryStreamUpdate {
+  meetingId: string;
+  processId: string;
+  delta: string;
+  terminal: boolean;
+}
+
 function restoredSummaryStatus(response?: SummaryProcessResponse | null): SummaryStatus {
   if (!response) return 'idle';
   if (response.status === 'pending' || response.status === 'processing') return 'processing';
@@ -100,6 +108,7 @@ export function useSummaryGeneration({
       ? restored?.error || 'Summary generation failed. Please retry.'
       : null,
   );
+  const [streamingMarkdown, setStreamingMarkdown] = useState('');
   const mountedRef = useRef(true);
   const visibleMeetingIdRef = useRef(meeting.id);
   visibleMeetingIdRef.current = meeting.id;
@@ -159,6 +168,7 @@ export function useSummaryGeneration({
       return;
     }
     activeProcessIdRef.current = null;
+    setStreamingMarkdown('');
     setSummaryError(message);
     setSummaryStatus('error');
     toast.error(`Failed to ${isRegeneration ? 'regenerate' : 'generate'} summary`, {
@@ -176,6 +186,7 @@ export function useSummaryGeneration({
       return;
     }
     if (pollingResult.status === 'cancelled') {
+      setStreamingMarkdown('');
       let existing: SummaryProcessResponse;
       try {
         existing = await invokeTauri<SummaryProcessResponse>('api_get_summary', {
@@ -235,6 +246,7 @@ export function useSummaryGeneration({
     }
 
     if (pollingResult.status === 'completed') {
+      setStreamingMarkdown('');
       const summary = parseSummaryContent(pollingResult.data);
       if (!summary) {
         await failGeneration(generationId, isRegeneration,
@@ -289,6 +301,20 @@ export function useSummaryGeneration({
   }, [meeting.id, stopSummaryPolling]);
 
   useEffect(() => {
+    let unlisten: (() => void) | undefined;
+    void listen<SummaryStreamUpdate>('summary-stream-update', ({ payload }) => {
+      if (
+        payload.meetingId === meeting.id
+        && payload.processId === activeProcessIdRef.current
+        && payload.delta
+      ) {
+        setStreamingMarkdown(current => current + payload.delta);
+      }
+    }).then((stop) => { unlisten = stop; });
+    return () => { unlisten?.(); };
+  }, [meeting.id]);
+
+  useEffect(() => {
     if (!initialSummary || initialSummary.meeting_id !== meeting.id) return;
     const status = restoredSummaryStatus(initialSummary);
     setSummaryStatus(status);
@@ -322,6 +348,7 @@ export function useSummaryGeneration({
 
     const generationId = ++generationIdRef.current;
     activeProcessIdRef.current = null;
+    setStreamingMarkdown('');
     setSummaryStatus(isRegeneration ? 'regenerating' : 'processing');
     setSummaryError(null);
 
@@ -587,6 +614,7 @@ export function useSummaryGeneration({
   return {
     summaryStatus,
     summaryError,
+    streamingMarkdown,
     handleGenerateSummary,
     handleRegenerateSummary,
     handleStopGeneration,

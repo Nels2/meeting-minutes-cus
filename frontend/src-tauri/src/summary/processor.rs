@@ -1,9 +1,10 @@
-use crate::summary::llm_client::{generate_summary, LLMProvider};
+use crate::summary::llm_client::{generate_custom_openai_streaming, generate_summary, LLMProvider};
 use crate::summary::templates::Template;
 use once_cell::sync::Lazy;
 use regex::Regex;
 use reqwest::Client;
 use std::path::PathBuf;
+use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
 use log::{error, info, warn};
 
@@ -380,10 +381,16 @@ pub(crate) async fn generate_meeting_summary(
     summary_language: Option<&str>,
     detected_transcript_language: Option<&str>,
     cached_english: Option<&str>,
+    stream_final: bool,
+    on_stream_delta: Option<Arc<dyn Fn(String) + Send + Sync>>,
 ) -> Result<GeneratedMeetingSummary, String> {
     if cancellation_token.is_some_and(CancellationToken::is_cancelled) {
         return Err("Summary generation was cancelled".to_string());
     }
+    // A streamed draft is only safe to display when the first final pass is
+    // already the persisted language. Translation/normalization remains a
+    // non-streaming final transform so users never see an intermediate draft.
+    let final_language_action = resolve_final_language_action(summary_language, detected_transcript_language);
     info!("Starting summary generation with provider: {:?}, model: {}", provider, model_name);
 
     let total_tokens = rough_token_count(text);
@@ -499,12 +506,31 @@ pub(crate) async fn generate_meeting_summary(
                 final_user_prompt.push_str(custom_prompt);
                 final_user_prompt.push_str("\n</user_context>");
             }
-            let completion = generate_summary(
-                client, provider, model_name, api_key, &final_system_prompt, &final_user_prompt,
-                ollama_endpoint, custom_openai_endpoint, max_tokens, temperature, top_p,
-                app_data_dir, cancellation_token,
-            )
-            .await?;
+            let completion = if stream_final
+                && matches!(final_language_action, FinalLanguageAction::ReturnEnglish)
+                && provider == &LLMProvider::CustomOpenAI {
+                match (custom_openai_endpoint, on_stream_delta.as_ref()) {
+                    (Some(endpoint), Some(on_delta)) => match generate_custom_openai_streaming(
+                        client, model_name, api_key, &final_system_prompt, &final_user_prompt,
+                        endpoint, max_tokens, temperature, top_p, cancellation_token, on_delta.as_ref(),
+                    ).await? {
+                        Some(completion) => completion,
+                        None => {
+                            warn!("Custom OpenAI server did not provide SSE; retrying final summary normally");
+                            generate_summary(client, provider, model_name, api_key, &final_system_prompt, &final_user_prompt,
+                                ollama_endpoint, custom_openai_endpoint, max_tokens, temperature, top_p,
+                                app_data_dir, cancellation_token).await?
+                        }
+                    },
+                    _ => generate_summary(client, provider, model_name, api_key, &final_system_prompt, &final_user_prompt,
+                        ollama_endpoint, custom_openai_endpoint, max_tokens, temperature, top_p,
+                        app_data_dir, cancellation_token).await?,
+                }
+            } else {
+                generate_summary(client, provider, model_name, api_key, &final_system_prompt, &final_user_prompt,
+                    ollama_endpoint, custom_openai_endpoint, max_tokens, temperature, top_p,
+                    app_data_dir, cancellation_token).await?
+            };
             let cleaned = clean_llm_markdown_detailed(&completion.content);
             stage_reasoning_stripped |= completion.reasoning_stripped || cleaned.reasoning_stripped;
             require_visible_markdown("Final summary", &cleaned)?;
@@ -512,7 +538,7 @@ pub(crate) async fn generate_meeting_summary(
         };
 
     let (final_markdown, normalization_fallback) =
-        match resolve_final_language_action(summary_language, detected_transcript_language) {
+        match final_language_action {
             FinalLanguageAction::Translate(language) => {
                 let translated = translate_markdown(
                     client, provider, model_name, api_key, &english_markdown, language,

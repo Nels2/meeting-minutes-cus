@@ -27,6 +27,9 @@ pub struct CustomOpenAIConfig {
     /// Top-P sampling parameter (0.0-1.0, optional)
     #[serde(rename = "topP")]
     pub top_p: Option<f32>,
+    /// Stream final summary tokens when the compatible server supports SSE.
+    #[serde(default, rename = "streamSummary")]
+    pub stream_summary: bool,
     /// Transcription API mode (audio or chat). Optional; defaults to audio when omitted.
     #[serde(rename = "transcriptionApi")]
     pub transcription_api: Option<String>,

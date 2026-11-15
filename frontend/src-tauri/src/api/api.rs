@@ -1228,6 +1228,7 @@ pub async fn api_save_custom_openai_config<R: Runtime>(
     max_tokens: Option<i32>,
     temperature: Option<f32>,
     top_p: Option<f32>,
+    stream_summary: Option<bool>,
 ) -> Result<serde_json::Value, String> {
     log_info!(
         "Custom OpenAI config save requested; endpoint_origin={}, model={}",
@@ -1272,6 +1273,7 @@ pub async fn api_save_custom_openai_config<R: Runtime>(
         max_tokens,
         temperature,
         top_p,
+        stream_summary: stream_summary.unwrap_or(false),
         transcription_api: None,
         transcription_prompt: None,
     };
@@ -1393,6 +1395,7 @@ pub async fn api_save_transcript_custom_openai_config<R: Runtime>(
         max_tokens,
         temperature,
         top_p,
+        stream_summary: false,
         transcription_api: Some(transcription_api),
         transcription_prompt: transcription_prompt
             .as_deref()

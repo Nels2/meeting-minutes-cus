@@ -337,6 +337,9 @@ async fn apply_summary(pool: &SqlitePool, config: &SummaryDeploymentConfig) -> R
                 top_p: custom
                     .top_p
                     .or_else(|| existing_custom.as_ref().and_then(|cfg| cfg.top_p)),
+                stream_summary: existing_custom
+                    .as_ref()
+                    .is_some_and(|cfg| cfg.stream_summary),
                 transcription_api: None,
                 transcription_prompt: None,
             },
@@ -452,6 +455,7 @@ async fn apply_transcription(
                 max_tokens: existing_custom.as_ref().and_then(|cfg| cfg.max_tokens),
                 temperature: existing_custom.as_ref().and_then(|cfg| cfg.temperature),
                 top_p: existing_custom.as_ref().and_then(|cfg| cfg.top_p),
+                stream_summary: false,
                 transcription_api: optional_trimmed(&custom.transcription_api)
                     .or_else(|| {
                         existing_custom

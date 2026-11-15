@@ -43,6 +43,7 @@ export interface ModelConfig {
   maxTokens?: number | null;
   temperature?: number | null;
   topP?: number | null;
+  streamSummary?: boolean;
 }
 
 interface OllamaModel {
@@ -161,6 +162,7 @@ export function ModelSettingsModal({
   const [customMaxTokens, setCustomMaxTokens] = useState<string>(modelConfig.maxTokens?.toString() || '');
   const [customTemperature, setCustomTemperature] = useState<string>(modelConfig.temperature?.toString() || '');
   const [customTopP, setCustomTopP] = useState<string>(modelConfig.topP?.toString() || '');
+  const [streamSummary, setStreamSummary] = useState<boolean>(modelConfig.streamSummary || false);
   const [isCustomOpenAIAdvancedOpen, setIsCustomOpenAIAdvancedOpen] = useState<boolean>(false);
   const [isTestingConnection, setIsTestingConnection] = useState<boolean>(false);
 
@@ -364,6 +366,7 @@ export function ModelSettingsModal({
       setCustomOpenAIEndpoint(modelConfig.customOpenAIEndpoint || '');
       setCustomOpenAIModel(modelConfig.customOpenAIModel || '');
       setCustomOpenAIApiKey(modelConfig.customOpenAIApiKey || '');
+      setStreamSummary(modelConfig.streamSummary || false);
       setCustomMaxTokens(modelConfig.maxTokens?.toString() || '');
       setCustomTemperature(modelConfig.temperature?.toString() || '');
       setCustomTopP(modelConfig.topP?.toString() || '');
@@ -372,7 +375,8 @@ export function ModelSettingsModal({
     modelConfig.provider,
     modelConfig.customOpenAIEndpoint,
     modelConfig.customOpenAIModel,
-    modelConfig.customOpenAIApiKey,
+  modelConfig.customOpenAIApiKey,
+  modelConfig.streamSummary,
     modelConfig.maxTokens,
     modelConfig.temperature,
     modelConfig.topP
@@ -639,6 +643,7 @@ export function ModelSettingsModal({
           maxTokens: customMaxTokens ? parseInt(customMaxTokens, 10) : null,
           temperature: customTemperature ? parseFloat(customTemperature) : null,
           topP: customTopP ? parseFloat(customTopP) : null,
+          streamSummary,
         });
         console.log('Custom OpenAI config saved successfully');
       } catch (err) {
@@ -662,6 +667,7 @@ export function ModelSettingsModal({
       maxTokens: modelConfig.provider === 'custom-openai' && customMaxTokens ? parseInt(customMaxTokens, 10) : null,
       temperature: modelConfig.provider === 'custom-openai' && customTemperature ? parseFloat(customTemperature) : null,
       topP: modelConfig.provider === 'custom-openai' && customTopP ? parseFloat(customTopP) : null,
+      streamSummary: modelConfig.provider === 'custom-openai' ? streamSummary : false,
       // For custom-openai, use the customOpenAIModel as the model field
       model: modelConfig.provider === 'custom-openai' ? customOpenAIModel.trim() : modelConfig.model,
     };
@@ -1056,6 +1062,15 @@ export function ModelSettingsModal({
                       placeholder="e.g., 0.9"
                       className="mt-1"
                     />
+                  </div>
+                  <div className="flex items-center justify-between gap-4 rounded-md border p-3">
+                    <div className="space-y-1">
+                      <Label htmlFor="custom-stream-summary">Stream summary tokens</Label>
+                      <p className="text-xs text-muted-foreground">
+                        Show the final summary as OpenWebUI generates it. Falls back automatically when streaming is unsupported.
+                      </p>
+                    </div>
+                    <Switch id="custom-stream-summary" checked={streamSummary} onCheckedChange={setStreamSummary} />
                   </div>
                 </div>
               )}

@@ -1,4 +1,5 @@
 use reqwest::{header, Client};
+use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use std::future::Future;
 use std::path::PathBuf;
@@ -145,6 +146,98 @@ impl ClaudeChatResponse {
 pub(crate) struct LlmCompletion {
     pub content: String,
     pub reasoning_stripped: bool,
+}
+
+/// Requests an OpenAI-compatible streamed completion. `Ok(None)` means the
+/// server answered normally rather than with SSE, so callers can retry via the
+/// regular completion path without changing the persisted-summary contract.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn generate_custom_openai_streaming(
+    client: &Client,
+    model_name: &str,
+    api_key: &str,
+    system_prompt: &str,
+    user_prompt: &str,
+    endpoint: &str,
+    max_tokens: Option<u32>,
+    temperature: Option<f32>,
+    top_p: Option<f32>,
+    cancellation_token: Option<&CancellationToken>,
+    on_delta: &(dyn Fn(String) + Send + Sync),
+) -> Result<Option<LlmCompletion>, String> {
+    let mut headers = header::HeaderMap::new();
+    headers.insert(header::AUTHORIZATION, format!("Bearer {}", api_key).parse().map_err(|_| "Invalid authorization header".to_string())?);
+    headers.insert(header::CONTENT_TYPE, "application/json".parse().map_err(|_| "Invalid content type".to_string())?);
+    let mut body = build_openai_compat_chat_body(
+        &LLMProvider::CustomOpenAI, model_name, system_prompt, user_prompt,
+        max_tokens, temperature, top_p,
+    );
+    body["stream"] = serde_json::Value::Bool(true);
+    let response = await_or_cancel(
+        client.post(format!("{}/chat/completions", endpoint.trim_end_matches('/')))
+            .headers(headers).json(&body).timeout(REQUEST_TIMEOUT_DURATION).send(),
+        cancellation_token,
+    ).await?.map_err(|error| format!("Failed to send streaming request to LLM: {error}"))?;
+    if !response.status().is_success() {
+        let status = response.status();
+        let body = await_or_cancel(response.text(), cancellation_token).await?
+            .unwrap_or_else(|_| "Unable to read error response".to_string());
+        // A number of OpenAI-compatible servers accept the regular completion
+        // request but do not implement SSE.  Treat their stream-specific
+        // rejection as an unsupported streaming response so the caller can
+        // transparently retry without `stream: true`.
+        if matches!(status.as_u16(), 400 | 404 | 405 | 415 | 422) {
+            log::warn!("Custom OpenAI server rejected streaming request ({status}): {body}");
+            return Ok(None);
+        }
+        return Err(format!("LLM streaming request failed with status {status}: {body}"));
+    }
+    let is_sse = response.headers().get(header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value.to_ascii_lowercase().contains("text/event-stream"));
+    if !is_sse { return Ok(None); }
+
+    let mut stream = response.bytes_stream();
+    let mut buffer = String::new();
+    let mut content = String::new();
+    let mut saw_done = false;
+    while let Some(chunk) = await_or_cancel(stream.next(), cancellation_token).await? {
+        let chunk = match chunk {
+            Ok(chunk) => chunk,
+            Err(error) if content.is_empty() => {
+                log::warn!("Custom OpenAI streaming response ended before content: {error}");
+                return Ok(None);
+            }
+            Err(error) => return Err(format!("Failed to read streaming response: {error}")),
+        };
+        buffer.push_str(&String::from_utf8_lossy(&chunk));
+        while let Some((boundary, delimiter_len)) = buffer
+            .find("\r\n\r\n").map(|index| (index, 4))
+            .or_else(|| buffer.find("\n\n").map(|index| (index, 2)))
+        {
+            let event = buffer[..boundary].replace('\r', "");
+            buffer.drain(..boundary + delimiter_len);
+            for line in event.lines().filter_map(|line| line.strip_prefix("data:")) {
+                let data = line.trim();
+                if data == "[DONE]" { saw_done = true; continue; }
+                let value: serde_json::Value = match serde_json::from_str(data) {
+                    Ok(value) => value,
+                    Err(_) if content.is_empty() => return Ok(None),
+                    Err(error) => return Err(format!("Malformed streaming response after content started: {error}")),
+                };
+                if let Some(delta) = value.pointer("/choices/0/delta/content").and_then(serde_json::Value::as_str) {
+                    if !delta.is_empty() {
+                        let delta = delta.to_string();
+                        on_delta(delta.clone());
+                        content.push_str(&delta);
+                    }
+                }
+            }
+        }
+    }
+    if content.is_empty() { return Ok(None); }
+    if !saw_done { warn!("Custom OpenAI stream ended without [DONE]; accepting received content"); }
+    Ok(Some(LlmCompletion { content: content.trim().to_string(), reasoning_stripped: false }))
 }
 
 impl ChatResponse {

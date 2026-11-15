@@ -163,6 +163,22 @@ describe('summary state restored when returning to a meeting', () => {
     expect(timers.size).toBe(0);
   });
 
+  test('accepts a completed response whose canonical timestamp ID has trailing zeroes', async () => {
+    const processId = '2026-09-15T12:34:56.123400000Z';
+    await show(response({ start: processId }));
+    getSummary = async () => response({
+      start: processId,
+      status: 'completed',
+      data: { markdown: 'Finished summary' },
+    });
+
+    await tick();
+
+    expect(state.summaryStatus).toBe('completed');
+    expect(text()).toContain('Finished summary');
+    expect(timers.size).toBe(0);
+  });
+
   test('keeps regeneration loading with old content and restores content on failure', async () => {
     await show(response({ data: { markdown: 'Previous summary' } }));
     expect(text()).toContain('processing');

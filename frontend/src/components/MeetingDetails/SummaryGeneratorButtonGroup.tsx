@@ -243,7 +243,7 @@ export function SummaryGeneratorButtonGroup({
   const isGenerating = summaryStatus === 'processing' || summaryStatus === 'summarizing' || summaryStatus === 'regenerating';
 
   return (
-    <ButtonGroup>
+    <ButtonGroup className="flex-wrap">
       {/* Generate Summary or Stop button */}
       {isGenerating ? (
         <Button
@@ -257,7 +257,7 @@ export function SummaryGeneratorButtonGroup({
           title="Stop summary generation"
         >
           <Square className="xl:mr-2" size={18} fill="currentColor" />
-          <span className="hidden lg:inline xl:inline">Stop</span>
+          <span>Stop</span>
         </Button>
       ) : (
         <Button
@@ -280,12 +280,12 @@ export function SummaryGeneratorButtonGroup({
           {isCheckingModels || isModelConfigLoading ? (
             <>
               <Loader2 className="animate-spin xl:mr-2" size={18} />
-              <span className="hidden xl:inline">Processing...</span>
+              <span>Processing...</span>
             </>
           ) : (
             <>
               <Sparkles className="xl:mr-2" size={18} />
-              <span className="hidden lg:inline xl:inline">{hasSummary ? 'Regenerate Summary' : 'Generate Summary'}</span>
+              <span>{hasSummary ? 'Regenerate' : 'Generate'}</span>
             </>
           )}
         </Button>
@@ -302,7 +302,7 @@ export function SummaryGeneratorButtonGroup({
             title="Summary Settings"
           >
             <Settings />
-            <span className="hidden lg:inline">AI Model</span>
+            <span>AI Model</span>
           </Button>
         </DialogTrigger>
         <DialogContent
@@ -334,7 +334,7 @@ export function SummaryGeneratorButtonGroup({
               title="Select summary template"
             >
               <FileText />
-              <span className="hidden lg:inline">Template</span>
+              <span>Template</span>
             </Button>
           </DropdownMenuTrigger>
           <DropdownMenuContent align="end">
