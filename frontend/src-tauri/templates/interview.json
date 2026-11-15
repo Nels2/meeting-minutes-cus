@@ -1,0 +1,26 @@
+{
+  "name": "Interview",
+  "description": "Capture interview questions, responses, evidence, and follow-up topics.",
+  "sections": [
+    {
+      "title": "Overview",
+      "instruction": "Summarize the purpose, participants, and context of the interview",
+      "format": "paragraph"
+    },
+    {
+      "title": "Questions and Responses",
+      "instruction": "Summarize the main questions and the interviewee’s answers, attributing statements where clear",
+      "format": "list"
+    },
+    {
+      "title": "Key Insights",
+      "instruction": "Identify notable experiences, examples, and insights supported by the interview",
+      "format": "list"
+    },
+    {
+      "title": "Follow-up",
+      "instruction": "List open questions and agreed next steps, including owners and dates only when stated",
+      "format": "list"
+    }
+  ]
+}

@@ -1,0 +1,26 @@
+{
+  "name": "Podcast",
+  "description": "Capture podcast topics, notable moments, and resources for show notes.",
+  "sections": [
+    {
+      "title": "Episode Overview",
+      "instruction": "Summarize the episode, participants, and central themes",
+      "format": "paragraph"
+    },
+    {
+      "title": "Topics and Highlights",
+      "instruction": "Describe the main topics and notable moments in order, with timestamps when available",
+      "format": "list"
+    },
+    {
+      "title": "Notable Quotes",
+      "instruction": "List accurate, attributable quotations from the transcript without inventing wording",
+      "format": "list"
+    },
+    {
+      "title": "Resources and Follow-up",
+      "instruction": "List resources, links, recommendations, and follow-up items mentioned; do not invent links",
+      "format": "list"
+    }
+  ]
+}

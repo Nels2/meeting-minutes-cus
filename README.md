@@ -283,13 +283,16 @@ Example summary configuration using a Custom OpenAI-compatible endpoint:
       "endpoint": "http://localhost:8000/v1",
       "maxTokens": 4096,
       "temperature": 0.2,
-      "topP": 0.95
+      "topP": 0.95,
+      "streamSummary": true
     }
   }
 }
 ```
 
-For Custom OpenAI summary configuration, only `provider`, `model`, and `customOpenAI.endpoint` are required. `apiKey`, `apiKeyEnv`, `maxTokens`, `temperature`, and `topP` are optional. If both `apiKeyEnv` and `apiKey` are provided, the environment variable wins.
+For Custom OpenAI summary configuration, only `provider`, `model`, and `customOpenAI.endpoint` are required. `apiKey`, `apiKeyEnv`, `maxTokens`, `temperature`, `topP`, and `streamSummary` are optional. If both `apiKeyEnv` and `apiKey` are provided, the environment variable wins.
+
+For transcription, `vadPreprocessingEnabled` is optional; a Custom OpenAI provider accepts `customOpenAI.endpoint`, `transcriptionApi` (`audio` or `chat`), and `transcriptionPrompt`. Deployment settings are applied on startup and database initialization. In seed mode, an existing provider and model cause the entire section to be skipped; use managed mode to apply the file to an existing configuration. Errors are logged per section and do not prevent other sections from being applied.
 
 Supported summary providers:
 

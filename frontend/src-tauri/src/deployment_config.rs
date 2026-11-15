@@ -56,6 +56,8 @@ struct TranscriptionDeploymentConfig {
     model: Option<String>,
     api_key: Option<String>,
     api_key_env: Option<String>,
+    vad_preprocessing_enabled: Option<bool>,
+    #[serde(rename = "customOpenAI", alias = "customOpenai")]
     custom_openai: Option<TranscriptCustomOpenAIDeploymentConfig>,
 }
 
@@ -69,6 +71,7 @@ struct SummaryDeploymentConfig {
     api_key: Option<String>,
     api_key_env: Option<String>,
     ollama_endpoint: Option<String>,
+    #[serde(rename = "customOpenAI", alias = "customOpenai")]
     custom_openai: Option<SummaryCustomOpenAIDeploymentConfig>,
 }
 
@@ -79,6 +82,7 @@ struct SummaryCustomOpenAIDeploymentConfig {
     max_tokens: Option<i32>,
     temperature: Option<f32>,
     top_p: Option<f32>,
+    stream_summary: Option<bool>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -270,6 +274,9 @@ async fn apply_summary(pool: &SqlitePool, config: &SummaryDeploymentConfig) -> R
                 .to_string(),
         );
     }
+    if let Some(custom) = &config.custom_openai {
+        required_trimmed(&custom.endpoint, "summary.customOpenAI.endpoint")?;
+    }
 
     let existing = SettingsRepository::get_model_config(pool)
         .await
@@ -337,9 +344,11 @@ async fn apply_summary(pool: &SqlitePool, config: &SummaryDeploymentConfig) -> R
                 top_p: custom
                     .top_p
                     .or_else(|| existing_custom.as_ref().and_then(|cfg| cfg.top_p)),
-                stream_summary: existing_custom
-                    .as_ref()
-                    .is_some_and(|cfg| cfg.stream_summary),
+                stream_summary: custom.stream_summary.unwrap_or_else(|| {
+                    existing_custom
+                        .as_ref()
+                        .is_some_and(|cfg| cfg.stream_summary)
+                }),
                 transcription_api: None,
                 transcription_prompt: None,
             },
@@ -413,6 +422,9 @@ async fn apply_transcription(
                 .to_string(),
         );
     }
+    if let Some(custom) = &config.custom_openai {
+        required_trimmed(&custom.endpoint, "transcription.customOpenAI.endpoint")?;
+    }
 
     let existing = SettingsRepository::get_transcript_config(pool)
         .await
@@ -421,9 +433,14 @@ async fn apply_transcription(
         return Ok(());
     }
 
-    SettingsRepository::save_transcript_config(pool, &provider, &model, None)
-        .await
-        .map_err(|e| format!("Failed to save deployed transcription config: {}", e))?;
+    SettingsRepository::save_transcript_config(
+        pool,
+        &provider,
+        &model,
+        config.vad_preprocessing_enabled,
+    )
+    .await
+    .map_err(|e| format!("Failed to save deployed transcription config: {}", e))?;
 
     let deployed_api_key =
         resolve_deployed_api_key(config.api_key_env.as_deref(), config.api_key.as_deref());
@@ -528,19 +545,27 @@ pub async fn apply_deployment_config<R: Runtime>(
         return Ok(());
     };
 
+    let mut errors = Vec::new();
     if let Some(calendar) = config.calendar.as_ref() {
-        apply_calendar(app, calendar).await?;
+        if let Err(error) = apply_calendar(app, calendar).await {
+            errors.push(format!("calendar: {error}"));
+        }
     }
-
     if let Some(summary) = config.summary.as_ref() {
-        apply_summary(pool, summary).await?;
+        if let Err(error) = apply_summary(pool, summary).await {
+            errors.push(format!("summary: {error}"));
+        }
     }
-
     if let Some(transcription) = config.transcription.as_ref() {
-        apply_transcription(pool, transcription).await?;
+        if let Err(error) = apply_transcription(pool, transcription).await {
+            errors.push(format!("transcription: {error}"));
+        }
     }
-
-    Ok(())
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(errors.join("; "))
+    }
 }
 
 #[cfg(test)]
@@ -551,6 +576,31 @@ mod tests {
         ApiKeySource, DeploymentMode,
     };
     use crate::database::models::{Setting, TranscriptSetting};
+
+    #[test]
+    fn documented_custom_openai_fields_deserialize_for_both_sections() {
+        let config: super::DeploymentConfig = serde_json::from_str(r#"{
+            "summary": {"mode":"managed", "provider":"custom-openai", "model":"summary-model",
+                "customOpenAI":{"endpoint":"http://localhost:8000/v1", "maxTokens":4096,
+                    "temperature":0.2, "topP":0.95, "streamSummary":true}},
+            "transcription": {"mode":"managed", "provider":"custom-openai", "model":"audio-model",
+                "vadPreprocessingEnabled":false, "customOpenAI":{"endpoint":"http://localhost:8000/v1",
+                    "transcriptionApi":"chat", "transcriptionPrompt":"Transcribe"}}
+        }"#).unwrap();
+        let summary = config.summary.unwrap().custom_openai.unwrap();
+        assert_eq!(
+            summary.endpoint.as_deref(),
+            Some("http://localhost:8000/v1")
+        );
+        assert_eq!(summary.max_tokens, Some(4096));
+        assert_eq!(summary.top_p, Some(0.95));
+        assert_eq!(summary.stream_summary, Some(true));
+        let transcription = config.transcription.unwrap();
+        assert_eq!(transcription.vad_preprocessing_enabled, Some(false));
+        let custom = transcription.custom_openai.unwrap();
+        assert_eq!(custom.transcription_api.as_deref(), Some("chat"));
+        assert_eq!(custom.transcription_prompt.as_deref(), Some("Transcribe"));
+    }
 
     fn summary_setting(provider: &str, model: &str) -> Setting {
         Setting {
