@@ -5,7 +5,7 @@ use crate::calendar::{
 use crate::database::models::{Setting, TranscriptSetting};
 use crate::database::repositories::setting::SettingsRepository;
 use crate::summary::CustomOpenAIConfig;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use sqlx::SqlitePool;
 use std::fs;
 use std::path::PathBuf;
@@ -13,9 +13,9 @@ use tauri::{AppHandle, Manager, Runtime};
 
 const DEPLOYMENT_CONFIG_FILE: &str = "deployment_config.json";
 
-#[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
-enum DeploymentMode {
+pub enum DeploymentMode {
     Seed,
     Managed,
 }
@@ -31,7 +31,6 @@ impl Default for DeploymentMode {
 struct DeploymentConfig {
     #[allow(dead_code)]
     version: Option<u32>,
-    calendar: Option<CalendarDeploymentConfig>,
     summary: Option<SummaryDeploymentConfig>,
     transcription: Option<TranscriptionDeploymentConfig>,
 }
@@ -112,7 +111,7 @@ fn read_deployment_config<R: Runtime>(
 
     let content = fs::read_to_string(&path)
         .map_err(|e| format!("Failed to read {}: {}", path.display(), e))?;
-    let config = serde_json::from_str(&content)
+    let config = serde_json::from_str(content.trim_start_matches('\u{feff}'))
         .map_err(|e| format!("Failed to parse {}: {}", path.display(), e))?;
     Ok(Some(config))
 }
@@ -137,9 +136,27 @@ fn optional_trimmed(value: &Option<String>) -> Option<String> {
 fn calendar_settings_from_deployment(
     config: &CalendarDeploymentConfig,
 ) -> Result<O365CalendarSettings, String> {
+    let tenant_id = required_trimmed(&config.tenant_id, "calendar.tenantId")?;
+    let client_id = required_trimmed(&config.client_id, "calendar.clientId")?;
+    let tenant_alias = ["common", "organizations", "consumers"]
+        .iter()
+        .any(|alias| tenant_id.eq_ignore_ascii_case(alias));
+    let tenant_domain = tenant_id.contains('.')
+        && tenant_id.split('.').all(|label| {
+            !label.is_empty()
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+        });
+    if uuid::Uuid::parse_str(&tenant_id).is_err() && !tenant_alias && !tenant_domain {
+        return Err("calendar.tenantId must be an Entra tenant GUID, domain, or account alias".into());
+    }
+    if uuid::Uuid::parse_str(&client_id).is_err() {
+        return Err("calendar.clientId must be an Entra application GUID".into());
+    }
     Ok(O365CalendarSettings {
-        tenant_id: required_trimmed(&config.tenant_id, "calendar.tenantId")?,
-        client_id: required_trimmed(&config.client_id, "calendar.clientId")?,
+        tenant_id,
+        client_id,
         redirect_uri: optional_trimmed(&config.redirect_uri)
             .unwrap_or_else(|| default_calendar_redirect_uri().to_string()),
         scopes: optional_trimmed(&config.scopes)
@@ -239,22 +256,59 @@ fn resolve_deployed_api_key(
         })
 }
 
-async fn apply_calendar<R: Runtime>(
-    app: &AppHandle<R>,
-    config: &CalendarDeploymentConfig,
-) -> Result<(), String> {
-    let settings = calendar_settings_from_deployment(config)?;
-    let applied =
-        apply_deployed_calendar_settings(app, settings, config.mode == DeploymentMode::Managed)?;
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct CalendarDeployment {
+    pub source: CalendarDeploymentSource,
+    pub mode: DeploymentMode,
+}
 
-    if applied {
-        log::info!(
-            "Applied Microsoft Calendar deployment config in {:?} mode",
-            config.mode
-        );
+#[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub enum CalendarDeploymentSource {
+    Machine,
+    User,
+}
+
+fn read_calendar_section(path: &std::path::Path) -> Result<Option<CalendarDeploymentConfig>, String> {
+    #[derive(Deserialize)]
+    struct CalendarFile {
+        calendar: Option<CalendarDeploymentConfig>,
     }
 
-    Ok(())
+    let content = match fs::read_to_string(path) {
+        Ok(content) => content,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(format!("Failed to read {}: {error}", path.display())),
+    };
+    serde_json::from_str::<CalendarFile>(content.trim_start_matches('\u{feff}'))
+        .map(|file| file.calendar)
+        .map_err(|error| format!("Failed to parse {}: {error}", path.display()))
+}
+
+pub fn reload_calendar_deployment<R: Runtime>(app: &AppHandle<R>) -> Result<(), String> {
+    #[cfg(target_os = "windows")]
+    if let Some(root) = std::env::var_os("ProgramData") {
+        let path = PathBuf::from(root).join("Meetily").join(DEPLOYMENT_CONFIG_FILE);
+        if let Some(config) = read_calendar_section(&path)? {
+            return apply_calendar(app, config, CalendarDeploymentSource::Machine);
+        }
+    }
+
+    if let Some(config) = read_calendar_section(&deployment_config_path(app)?)? {
+        return apply_calendar(app, config, CalendarDeploymentSource::User);
+    }
+    apply_deployed_calendar_settings(app, None)
+}
+
+fn apply_calendar<R: Runtime>(
+    app: &AppHandle<R>,
+    config: CalendarDeploymentConfig,
+    source: CalendarDeploymentSource,
+) -> Result<(), String> {
+    let settings = calendar_settings_from_deployment(&config)?;
+    let deployment = CalendarDeployment { source, mode: config.mode };
+    apply_deployed_calendar_settings(app, Some((settings, deployment)))
 }
 
 async fn apply_summary(pool: &SqlitePool, config: &SummaryDeploymentConfig) -> Result<(), String> {
@@ -541,22 +595,23 @@ pub async fn apply_deployment_config<R: Runtime>(
     app: &AppHandle<R>,
     pool: &SqlitePool,
 ) -> Result<(), String> {
-    let Some(config) = read_deployment_config(app)? else {
-        return Ok(());
-    };
-
     let mut errors = Vec::new();
-    if let Some(calendar) = config.calendar.as_ref() {
-        if let Err(error) = apply_calendar(app, calendar).await {
-            errors.push(format!("calendar: {error}"));
-        }
+    if let Err(error) = reload_calendar_deployment(app) {
+        errors.push(format!("calendar: {error}"));
     }
-    if let Some(summary) = config.summary.as_ref() {
+    let config = match read_deployment_config(app) {
+        Ok(config) => config,
+        Err(error) => {
+            errors.push(error);
+            None
+        }
+    };
+    if let Some(summary) = config.as_ref().and_then(|config| config.summary.as_ref()) {
         if let Err(error) = apply_summary(pool, summary).await {
             errors.push(format!("summary: {error}"));
         }
     }
-    if let Some(transcription) = config.transcription.as_ref() {
+    if let Some(transcription) = config.as_ref().and_then(|config| config.transcription.as_ref()) {
         if let Err(error) = apply_transcription(pool, transcription).await {
             errors.push(format!("transcription: {error}"));
         }
@@ -576,6 +631,31 @@ mod tests {
         ApiKeySource, DeploymentMode,
     };
     use crate::database::models::{Setting, TranscriptSetting};
+
+    #[test]
+    fn calendar_deployment_reads_only_its_section_and_validates_ids() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(super::DEPLOYMENT_CONFIG_FILE);
+        assert!(super::read_calendar_section(&path).unwrap().is_none());
+
+        std::fs::write(&path, r#"{
+            "calendar": {"mode":"managed", "tenantId":"example.onmicrosoft.com",
+                "clientId":"12345678-1234-4234-9234-1234567890aa"},
+            "summary": "unrelated value"
+        }"#).unwrap();
+        let section = super::read_calendar_section(&path).unwrap().unwrap();
+        let settings = super::calendar_settings_from_deployment(&section).unwrap();
+        assert_eq!(section.mode, DeploymentMode::Managed);
+        assert_eq!(settings.redirect_uri, "http://localhost");
+        assert_eq!(settings.client_id, "12345678-1234-4234-9234-1234567890aa");
+
+        std::fs::write(&path, r#"{"calendar":{"tenantId":"contoso.com","clientId":"invalid"}}"#).unwrap();
+        let section = super::read_calendar_section(&path).unwrap().unwrap();
+        assert!(super::calendar_settings_from_deployment(&section).is_err());
+
+        std::fs::write(&path, "{").unwrap();
+        assert!(super::read_calendar_section(&path).is_err());
+    }
 
     #[test]
     fn documented_custom_openai_fields_deserialize_for_both_sections() {

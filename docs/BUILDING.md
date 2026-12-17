@@ -405,3 +405,27 @@ The commands above create a local source build. Use the production Windows build
 The distribution workflows (`build.yml`, `build-windows.yml`, and `build-devtest.yml`) set `CMAKE_PROJECT_INCLUDE` to `.github/force-portable-ggml.cmake`, which forces `GGML_NATIVE=OFF`, and use `RUSTFLAGS=-C target-cpu=x86-64-v2`. The hook configures Whisper's native C/C++ build; Rust flags do not. `WHISPER_NATIVE=OFF` and plain `GGML_*` variables are not replacements.
 
 </details>
+
+
+## Deploying Microsoft 365 Calendar settings on Windows
+
+Deploy the following file as %ProgramData%\Meetily\deployment_config.json with your machine management tooling. Use administrator-managed file permissions and give Meetily users read access.
+
+```json
+{
+  "version": 1,
+  "calendar": {
+    "mode": "managed",
+    "tenantId": "YOUR_ENTRA_TENANT_ID",
+    "clientId": "YOUR_ENTRA_APPLICATION_CLIENT_ID",
+    "redirectUri": "http://localhost",
+    "scopes": "openid profile offline_access User.Read Calendars.Read"
+  }
+}
+```
+
+Configure the Entra application as a public desktop client with the registered loopback redirect and delegated Microsoft Graph permissions. Each user connects their own account under **Settings → Calendar**. Leave credentials and tokens out of the deployment file. See [Microsoft Entra desktop app registration](https://learn.microsoft.com/en-us/entra/identity-platform/scenario-desktop-app-registration).
+
+At startup and when a user selects **Reload Deployment**, Meetily checks the machine-wide calendar section first. When it is absent, Meetily checks deployment_config.json in the Tauri app data directory (%APPDATA%\com.meetily.ai on Windows). Summary and transcription deployment settings still use the per-user file. Managed calendar fields are read-only. Change the mode to seed to supply defaults only to users who have no configured client. Changing the tenant ID, client ID, or scopes requires users to reconnect. An invalid deployment file leaves the last applied settings in effect.
+
+See [iPhone companion setup and summary transfer](../ios/README.md).

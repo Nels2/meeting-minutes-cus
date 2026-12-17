@@ -350,7 +350,7 @@ export function SummaryPanel({
             isGenerating={isSummaryLoading}
           />
         </div>
-      ) : transcripts?.length > 0 && (
+      ) : (
         <div className="flex-1 overflow-y-auto min-h-0">
           <div className="p-6 w-full">
             <BlockNoteSummaryView

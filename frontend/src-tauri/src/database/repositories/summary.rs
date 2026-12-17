@@ -78,7 +78,10 @@ impl SummaryProcessesRepository {
         meeting_id: &str,
     ) -> Result<Option<SummaryProcess>, sqlx::Error> {
         sqlx::query_as::<_, SummaryProcess>(
-            "SELECT p.* FROM summary_processes p JOIN transcript_chunks t ON p.meeting_id = t.meeting_id WHERE p.meeting_id = ?",
+            "SELECT p.* FROM summary_processes p WHERE p.meeting_id = ? AND (
+                EXISTS (SELECT 1 FROM transcript_chunks t WHERE t.meeting_id = p.meeting_id)
+                OR EXISTS (SELECT 1 FROM mobile_summary_imports i WHERE i.meeting_id = p.meeting_id)
+            )",
         )
         .bind(meeting_id)
         .fetch_optional(pool)

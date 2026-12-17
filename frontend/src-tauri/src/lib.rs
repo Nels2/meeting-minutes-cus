@@ -59,6 +59,8 @@ pub mod summary;
 pub mod tray;
 pub mod utils;
 pub mod whisper_engine;
+mod custom_words;
+mod mobile_summary;
 
 use audio::{list_audio_devices, trigger_audio_permission, AudioDevice};
 use log::{error as log_error, info as log_info};
@@ -680,6 +682,9 @@ pub fn run() {
             });
 
             // Set models directory to use app_data_dir (unified storage location)
+            if let Err(error) = custom_words::load(_app.handle()) {
+                log::warn!("Could not load custom transcription words: {error}");
+            }
             whisper_engine::commands::set_models_directory(&_app.handle());
 
             // Start meeting detection automatically only if the user opted in.
@@ -806,6 +811,9 @@ pub fn run() {
             analytics::commands::track_analytics_enabled,
             analytics::commands::track_analytics_disabled,
             analytics::commands::track_analytics_transparency_viewed,
+            mobile_summary::import_mobile_summary,
+            custom_words::get_custom_words,
+            custom_words::save_custom_words,
             whisper_engine::commands::whisper_init,
             whisper_engine::commands::whisper_get_available_models,
             whisper_engine::commands::whisper_load_model,
@@ -940,6 +948,7 @@ pub fn run() {
             audio::recording_preferences::select_recording_folder,
             calendar::calendar_get_o365_settings,
             calendar::calendar_save_o365_settings,
+            calendar::calendar_reload_o365_deployment,
             calendar::calendar_get_o365_auth_url,
             calendar::calendar_start_o365_sign_in,
             calendar::calendar_exchange_o365_redirect,

@@ -32,6 +32,7 @@ interface O365CalendarState {
   settings: O365CalendarSettingsValue;
   connected: boolean;
   lastEvents: O365CalendarEvent[];
+  deployment?: { source: 'machine' | 'user'; mode: 'seed' | 'managed' } | null;
 }
 
 interface O365CalendarSignInResult {
@@ -114,11 +115,14 @@ export function O365CalendarSettings() {
   const [lastAuthUrl, setLastAuthUrl] = useState('');
   const [isBusy, setIsBusy] = useState(false);
   const [connectStatus, setConnectStatus] = useState('');
+  const [deployment, setDeployment] = useState<O365CalendarState['deployment']>();
+  const managed = deployment?.mode === 'managed';
 
   const loadState = useCallback(async () => {
     const state = await invoke<O365CalendarState>('calendar_get_o365_settings');
     setSettings(normalizeSettings({ ...defaultSettings, ...state.settings }));
     setConnected(state.connected);
+    setDeployment(state.deployment);
     setEvents(state.lastEvents || []);
   }, []);
 
@@ -129,6 +133,21 @@ export function O365CalendarSettings() {
     });
   }, [loadState]);
 
+  const reloadDeployment = async () => {
+    setIsBusy(true);
+    try {
+      await invoke('calendar_reload_o365_deployment');
+      await loadState();
+      setLastAuthUrl('');
+      setRedirectUrl('');
+      toast.success('Calendar deployment settings reloaded');
+    } catch (error) {
+      toast.error(errorMessage(error, 'Failed to reload calendar deployment'));
+    } finally {
+      setIsBusy(false);
+    }
+  };
+
   const saveSettings = async () => {
     setIsBusy(true);
     try {
@@ -137,6 +156,7 @@ export function O365CalendarSettings() {
       if (redirectError) throw new Error(redirectError);
       setSettings(normalizedSettings);
       await invoke('calendar_save_o365_settings', { settings: normalizedSettings });
+      await loadState();
       toast.success('Calendar settings saved');
     } catch (error) {
       console.error('Failed to save calendar settings:', error);
@@ -171,6 +191,7 @@ export function O365CalendarSettings() {
       toast.success('Microsoft 365 calendar connected');
       await refreshEvents();
     } catch (error) {
+      await loadState().catch(() => {});
       console.error('Failed to start O365 sign-in:', error);
       toast.error(errorMessage(error, 'Failed to start O365 sign-in'));
     } finally {
@@ -290,11 +311,17 @@ export function O365CalendarSettings() {
           <div>
             <h3 className="text-lg font-semibold text-gray-900 dark:text-gray-100">Microsoft 365 Calendar</h3>
             <p className="mt-1 text-sm text-gray-600 dark:text-gray-400">
-              Connect a custom Entra ID app with delegated Graph calendar access.
+              {deployment
+                ? `Deployment file: ${deployment.source === 'machine' ? 'machine-wide' : 'per-user'} (${deployment.mode}).`
+                : 'Configured on this device.'}
+              {!connected && ' Connect your Microsoft account to sync upcoming events.'}
             </p>
           </div>
           <div className="flex flex-wrap gap-2">
-            <Button type="button" variant="outline" size="sm" onClick={saveSettings} disabled={isBusy}>
+            <Button type="button" variant="outline" size="sm" onClick={reloadDeployment} disabled={isBusy}>
+              Reload Deployment
+            </Button>
+            <Button type="button" variant="outline" size="sm" onClick={saveSettings} disabled={isBusy || managed}>
               <Save className="mr-2 h-4 w-4" />
               Save
             </Button>
@@ -303,7 +330,7 @@ export function O365CalendarSettings() {
               size="sm"
               onClick={connect}
               disabled={isBusy}
-              className="bg-blue-600 text-white hover:bg-blue-700 dark:bg-blue-500 dark:text-white dark:hover:bg-blue-600"
+              variant="blue"
             >
               {connectStatus ? <Loader2 className="mr-2 h-4 w-4 animate-spin" /> : <Link2 className="mr-2 h-4 w-4" />}
               {connectStatus || 'Connect'}
@@ -324,6 +351,7 @@ export function O365CalendarSettings() {
             <Input
               id="o365-tenant-id"
               value={settings.tenantId}
+              readOnly={managed}
               onChange={(event) => setSettings({ ...settings, tenantId: event.target.value })}
               placeholder="common, organizations, or tenant GUID"
             />
@@ -333,6 +361,7 @@ export function O365CalendarSettings() {
             <Input
               id="o365-client-id"
               value={settings.clientId}
+              readOnly={managed}
               onChange={(event) => setSettings({ ...settings, clientId: event.target.value })}
               placeholder="Application client ID"
             />
@@ -343,12 +372,14 @@ export function O365CalendarSettings() {
               <Input
                 id="o365-redirect-uri"
                 value={settings.redirectUri}
+                readOnly={managed}
                 onChange={(event) => setSettings({ ...settings, redirectUri: event.target.value })}
                 placeholder={RECOMMENDED_REDIRECT_URI}
               />
               <Button
                 type="button"
                 variant="outline"
+                disabled={managed || isBusy}
                 onClick={() => setSettings({ ...settings, redirectUri: RECOMMENDED_REDIRECT_URI })}
               >
                 Use Default
@@ -364,6 +395,7 @@ export function O365CalendarSettings() {
             <Input
               id="o365-scopes"
               value={settings.scopes}
+              readOnly={managed}
               onChange={(event) => setSettings({ ...settings, scopes: event.target.value })}
               onBlur={() => setSettings((current) => normalizeSettings(current))}
             />
@@ -457,7 +489,7 @@ export function O365CalendarSettings() {
                     type="button"
                     size="sm"
                     onClick={() => startRecordingFromEvent(event)}
-                    className="bg-blue-600 text-white hover:bg-blue-700 dark:bg-blue-500 dark:text-white dark:hover:bg-blue-600"
+                    variant="blue"
                   >
                     <Play className="mr-2 h-4 w-4" />
                     Record

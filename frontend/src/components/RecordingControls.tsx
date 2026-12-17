@@ -455,7 +455,7 @@ export const RecordingControls: React.FC<RecordingControlsProps> = ({
                           >
                             <Square size={16} />
                             {isStopping && (
-                              <div className="absolute -top-8 text-gray-600 font-medium text-xs">
+                              <div className="absolute -top-8 text-gray-600 dark:text-gray-300 font-medium text-xs">
                                 Stopping...
                               </div>
                             )}
@@ -489,7 +489,7 @@ export const RecordingControls: React.FC<RecordingControlsProps> = ({
 
         {/* Show validation status only */}
         {isValidatingModel && (
-          <div className="text-xs text-gray-600 text-center mt-2">
+          <div className="text-xs text-gray-600 dark:text-gray-300 text-center mt-2">
             Validating speech recognition...
           </div>
         )}
@@ -519,7 +519,7 @@ export const RecordingControls: React.FC<RecordingControlsProps> = ({
         )}
 
         {/* {showPlayback && recordingPath && (
-        <div className="text-sm text-gray-600 px-4">
+        <div className="text-sm text-gray-600 dark:text-gray-300 px-4">
           Recording saved to: {recordingPath}
         </div>
       )} */}

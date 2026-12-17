@@ -15,6 +15,7 @@ interface MeetingDetectionSettings {
   auto_start_recording: boolean;
   auto_stop_recording: boolean;
   detect_zoom: boolean;
+  detect_webex: boolean;
   detect_teams: boolean;
   detect_google_meet: boolean;
   notify_on_detection: boolean;
@@ -42,6 +43,7 @@ const defaultSettings: MeetingDetectionSettings = {
   auto_start_recording: false,
   auto_stop_recording: true,
   detect_zoom: true,
+  detect_webex: true,
   detect_teams: true,
   detect_google_meet: true,
   notify_on_detection: true,
@@ -197,6 +199,14 @@ export function MeetingDetectionSettings() {
           checked={settings.detect_zoom}
           disabled={isSaving || !settings.enabled}
           onToggle={() => handleToggle('detect_zoom')}
+        />
+        <ToggleRow
+          icon={<Video className="h-5 w-5 text-blue-500" />}
+          label="Webex"
+          description="Detect Webex meetings from visible desktop and browser windows on Windows."
+          checked={settings.detect_webex}
+          disabled={isSaving || !settings.enabled}
+          onToggle={() => handleToggle('detect_webex')}
         />
         <ToggleRow
           icon={<Users className="h-5 w-5 text-violet-500" />}

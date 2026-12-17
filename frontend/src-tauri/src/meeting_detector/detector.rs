@@ -25,10 +25,16 @@ pub struct MeetingDetectionSettings {
     pub auto_start_recording: bool,
     pub auto_stop_recording: bool,
     pub detect_zoom: bool,
+    #[serde(default = "webex_enabled")]
+    pub detect_webex: bool,
     pub detect_teams: bool,
     pub detect_google_meet: bool,
     pub notify_on_detection: bool,
     pub poll_interval_secs: u64,
+}
+
+fn webex_enabled() -> bool {
+    true
 }
 
 impl Default for MeetingDetectionSettings {
@@ -38,6 +44,7 @@ impl Default for MeetingDetectionSettings {
             auto_start_recording: false,
             auto_stop_recording: true,
             detect_zoom: true,
+            detect_webex: webex_enabled(),
             detect_teams: true,
             detect_google_meet: true,
             notify_on_detection: true,
@@ -360,10 +367,29 @@ fn matches_process_name(value: &str, needles: &[&str]) -> bool {
     })
 }
 
+#[cfg(any(target_os = "windows", test))]
+fn is_webex_meeting_title(title: &str) -> bool {
+    let title = title.trim().to_ascii_lowercase();
+    title == "cisco webex meeting"
+        || title.starts_with("cisco webex meeting - ")
+        || title.ends_with(" - cisco webex meeting")
+        || title.starts_with("webex meeting - ")
+        || [" - microsoft edge", " - google chrome", " - mozilla firefox"]
+            .iter()
+            .any(|suffix| title.strip_suffix(suffix).is_some_and(|page| {
+                matches!(page, "cisco webex meeting" | "webex meeting")
+                    || page.ends_with(" - cisco webex meeting")
+            }))
+}
+
 #[cfg(target_os = "windows")]
 fn detect_by_platform_window_title(settings: &MeetingDetectionSettings) -> Option<DetectedMeeting> {
     for title in windows_visible_window_titles() {
         let normalized = title.to_lowercase();
+
+        if settings.detect_webex && is_webex_meeting_title(&title) {
+            return Some(detected("Webex", "Webex meeting window".into(), true));
+        }
 
         if settings.detect_google_meet
             && (normalized.contains("google meet")
@@ -443,6 +469,16 @@ fn windows_visible_window_titles() -> Vec<String> {
 mod tests {
     use super::matches_process_name;
     use crate::meeting_detector::meeting_apps::{BROWSER_PROCESSES, TEAMS_PROCESSES};
+
+    #[test]
+    fn webex_titles_require_a_meeting_signal() {
+        use super::is_webex_meeting_title;
+
+        assert!(is_webex_meeting_title("Cisco Webex Meeting"));
+        assert!(is_webex_meeting_title("Standup - Cisco Webex Meeting - Google Chrome"));
+        assert!(!is_webex_meeting_title("Cisco Webex Meetings"));
+        assert!(!is_webex_meeting_title("Join a Webex Meeting - Google Chrome"));
+    }
 
     #[test]
     fn teams_process_matching_does_not_match_steam_service() {

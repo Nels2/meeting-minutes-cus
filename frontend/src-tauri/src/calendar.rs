@@ -1,3 +1,4 @@
+use crate::deployment_config::{CalendarDeployment, DeploymentMode};
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
 use chrono::{DateTime, Duration, NaiveDateTime, Utc};
@@ -6,7 +7,9 @@ use reqwest::header::{HeaderMap, HeaderValue, AUTHORIZATION, CONTENT_TYPE};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::fs;
+use std::io::Write;
 use std::path::PathBuf;
+use std::sync::Mutex;
 use tauri::{AppHandle, Manager, Runtime};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
@@ -16,8 +19,9 @@ use url::{form_urlencoded, Url};
 const DEFAULT_SCOPES: &str = "openid profile offline_access User.Read Calendars.Read";
 const GRAPH_BASE_URL: &str = "https://graph.microsoft.com/v1.0";
 const O365_SIGN_IN_TIMEOUT_SECONDS: u64 = 120;
+static STATE_WRITE: Mutex<()> = Mutex::new(());
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct O365CalendarSettings {
     pub tenant_id: String,
@@ -26,7 +30,7 @@ pub struct O365CalendarSettings {
     pub scopes: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct O365CalendarToken {
     pub access_token: String,
@@ -53,6 +57,7 @@ pub struct O365CalendarConnectionState {
     pub settings: O365CalendarSettings,
     pub connected: bool,
     pub last_events: Vec<O365CalendarEvent>,
+    pub deployment: Option<CalendarDeployment>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -71,6 +76,8 @@ struct StoredCalendarState {
     pending_state: Option<String>,
     pending_redirect_uri: Option<String>,
     last_events: Vec<O365CalendarEvent>,
+    #[serde(default)]
+    deployment: Option<CalendarDeployment>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -173,7 +180,13 @@ fn write_state<R: Runtime>(app: &AppHandle<R>, state: &StoredCalendarState) -> R
     let path = calendar_state_path(app)?;
     let content = serde_json::to_string_pretty(state)
         .map_err(|e| format!("Failed to serialize calendar settings: {}", e))?;
-    fs::write(path, content).map_err(|e| format!("Failed to save calendar settings: {}", e))
+    let save = || -> std::io::Result<()> {
+        let mut file = tempfile::NamedTempFile::new_in(path.parent().expect("calendar state directory"))?;
+        file.write_all(content.as_bytes())?;
+        file.persist(&path)?;
+        Ok(())
+    };
+    save().map_err(|error| format!("Failed to save calendar settings: {error}"))
 }
 
 pub fn default_calendar_scopes() -> &'static str {
@@ -198,35 +211,57 @@ fn reconcile_deployed_calendar_state(
         return Ok((state, false));
     }
 
-    let client_changed = state.settings.tenant_id.trim() != deployed_settings.tenant_id
-        || state.settings.client_id.trim() != deployed_settings.client_id;
-
+    let authorization_changed = state.settings.tenant_id != deployed_settings.tenant_id
+        || state.settings.client_id != deployed_settings.client_id
+        || state.settings.scopes != deployed_settings.scopes;
+    let settings_changed = state.settings != deployed_settings;
     state.settings = deployed_settings;
-
-    if managed && client_changed {
-        state.token = None;
+    if settings_changed {
         state.pending_verifier = None;
         state.pending_state = None;
         state.pending_redirect_uri = None;
+    }
+
+    if authorization_changed {
+        state.token = None;
         state.last_events.clear();
     }
 
-    Ok((state, true))
+    Ok((state, settings_changed))
 }
 
 pub fn apply_deployed_calendar_settings<R: Runtime>(
     app: &AppHandle<R>,
-    deployed_settings: O365CalendarSettings,
-    managed: bool,
-) -> Result<bool, String> {
+    config: Option<(O365CalendarSettings, CalendarDeployment)>,
+) -> Result<(), String> {
+    let _lock = STATE_WRITE.lock().unwrap();
     let state = read_state(app)?;
-    let (state, applied) = reconcile_deployed_calendar_state(state, deployed_settings, managed)?;
-
-    if applied {
+    let previous_deployment = state.deployment.clone();
+    let (mut state, applied, deployment) = match config {
+        Some((settings, deployment)) => {
+            let managed = deployment.mode == DeploymentMode::Managed;
+            let (state, applied) = reconcile_deployed_calendar_state(state, settings, managed)?;
+            (state, applied, Some(deployment))
+        }
+        None => (state, false, None),
+    };
+    if applied || previous_deployment != deployment {
+        state.deployment = deployment;
         write_state(app, &state)?;
     }
+    Ok(())
+}
 
-    Ok(applied)
+fn update_calendar_settings(
+    state: StoredCalendarState,
+    settings: O365CalendarSettings,
+) -> Result<StoredCalendarState, String> {
+    if state.deployment.as_ref().is_some_and(|deployment| deployment.mode == DeploymentMode::Managed)
+        && state.settings != settings
+    {
+        return Err("Calendar settings are managed by your deployment file".into());
+    }
+    reconcile_deployed_calendar_state(state, settings, true).map(|(state, _)| state)
 }
 
 fn random_token(len: usize) -> String {
@@ -516,7 +551,7 @@ async fn exchange_refresh_token(
 }
 
 async fn ensure_access_token<R: Runtime>(app: &AppHandle<R>) -> Result<String, String> {
-    let mut state = read_state(app)?;
+    let state = read_state(app)?;
     let token = state
         .token
         .clone()
@@ -527,13 +562,18 @@ async fn ensure_access_token<R: Runtime>(app: &AppHandle<R>) -> Result<String, S
     }
 
     let refresh_token = token
-        .refresh_token
+        .refresh_token.as_deref()
         .ok_or_else(|| "Calendar token expired and no refresh token is available".to_string())?;
     let client = reqwest::Client::new();
-    let refreshed = exchange_refresh_token(&client, &state.settings, &refresh_token).await?;
+    let refreshed = exchange_refresh_token(&client, &state.settings, refresh_token).await?;
+    let _lock = STATE_WRITE.lock().unwrap();
+    let mut current = read_state(app)?;
+    if current.settings != state.settings || current.token.as_ref() != Some(&token) {
+        return Err("Calendar connection changed while refreshing. Try again.".into());
+    }
     let access_token = refreshed.access_token.clone();
-    state.token = Some(refreshed);
-    write_state(app, &state)?;
+    current.token = Some(refreshed);
+    write_state(app, &current)?;
     Ok(access_token)
 }
 
@@ -621,7 +661,11 @@ async fn fetch_events_from_graph<R: Runtime>(
         .collect::<Vec<_>>();
     let events = prune_past_events(events, Utc::now(), keep_ended_grace);
 
+    let _lock = STATE_WRITE.lock().unwrap();
     let mut state = read_state(app)?;
+    if state.token.as_ref().map(|token| token.access_token.as_str()) != Some(access_token.as_str()) {
+        return Err("Calendar connection changed while fetching events. Try again.".into());
+    }
     state.last_events = events.clone();
     write_state(app, &state)?;
 
@@ -677,15 +721,20 @@ async fn exchange_o365_redirect_url<R: Runtime>(
         .await
         .map_err(|e| format!("Failed to parse Microsoft token response: {}", e))?;
 
-    state.token = Some(O365CalendarToken {
+    let _lock = STATE_WRITE.lock().unwrap();
+    let mut current = read_state(app)?;
+    if current.settings != state.settings || current.pending_state != state.pending_state {
+        return Err("Calendar settings changed during sign-in. Start sign-in again.".into());
+    }
+    current.token = Some(O365CalendarToken {
         access_token: token.access_token,
         refresh_token: token.refresh_token,
         expires_at: Utc::now().timestamp() + token.expires_in.unwrap_or(3600) - 60,
     });
-    state.pending_state = None;
-    state.pending_verifier = None;
-    state.pending_redirect_uri = None;
-    write_state(app, &state)
+    current.pending_state = None;
+    current.pending_verifier = None;
+    current.pending_redirect_uri = None;
+    write_state(app, &current)
 }
 
 async fn handle_loopback_redirect<R: Runtime>(
@@ -726,6 +775,7 @@ async fn handle_loopback_redirect<R: Runtime>(
 pub async fn calendar_get_o365_settings<R: Runtime>(
     app: AppHandle<R>,
 ) -> Result<O365CalendarConnectionState, String> {
+    let _lock = STATE_WRITE.lock().unwrap();
     let mut state = read_state(&app)?;
     if prune_stored_past_events(&mut state, Duration::zero()) {
         write_state(&app, &state)?;
@@ -735,7 +785,15 @@ pub async fn calendar_get_o365_settings<R: Runtime>(
         settings: state.settings,
         connected: state.token.is_some(),
         last_events: state.last_events,
+        deployment: state.deployment,
     })
+}
+
+#[tauri::command]
+pub async fn calendar_reload_o365_deployment<R: Runtime>(
+    app: AppHandle<R>,
+) -> Result<(), String> {
+    crate::deployment_config::reload_calendar_deployment(&app)
 }
 
 #[tauri::command]
@@ -745,13 +803,14 @@ pub async fn calendar_save_o365_settings<R: Runtime>(
 ) -> Result<(), String> {
     let settings = normalize_settings(settings);
     require_settings(&settings)?;
-    let mut state = read_state(&app)?;
-    state.settings = settings;
+    let _lock = STATE_WRITE.lock().unwrap();
+    let state = update_calendar_settings(read_state(&app)?, settings)?;
     write_state(&app, &state)
 }
 
 #[tauri::command]
 pub async fn calendar_get_o365_auth_url<R: Runtime>(app: AppHandle<R>) -> Result<String, String> {
+    let _lock = STATE_WRITE.lock().unwrap();
     let mut state = read_state(&app)?;
     state.settings = normalize_settings(state.settings);
     require_settings(&state.settings)?;
@@ -787,9 +846,11 @@ pub async fn calendar_start_o365_sign_in<R: Runtime>(
     let listener = match TcpListener::bind("localhost:0").await {
         Ok(listener) => listener,
         Err(_) => {
-            let mut state = read_state(&app)?;
-            state.settings = settings;
-            write_state(&app, &state)?;
+            {
+                let _lock = STATE_WRITE.lock().unwrap();
+                let state = update_calendar_settings(read_state(&app)?, settings)?;
+                write_state(&app, &state)?;
+            }
             let auth_url = calendar_get_o365_auth_url(app.clone()).await?;
             crate::api::open_external_url(auth_url.clone()).await?;
             return Ok(O365CalendarSignInResult {
@@ -810,12 +871,14 @@ pub async fn calendar_start_o365_sign_in<R: Runtime>(
     let challenge = pkce_challenge(&verifier);
     let auth_url = build_authorize_url(&settings, &active_redirect_uri, &state_value, &challenge)?;
 
-    let mut state = read_state(&app)?;
-    state.settings = settings;
-    state.pending_verifier = Some(verifier);
-    state.pending_state = Some(state_value);
-    state.pending_redirect_uri = Some(active_redirect_uri);
-    write_state(&app, &state)?;
+    {
+        let _lock = STATE_WRITE.lock().unwrap();
+        let mut state = update_calendar_settings(read_state(&app)?, settings)?;
+        state.pending_verifier = Some(verifier);
+        state.pending_state = Some(state_value);
+        state.pending_redirect_uri = Some(active_redirect_uri);
+        write_state(&app, &state)?;
+    }
 
     crate::api::open_external_url(auth_url.clone()).await?;
 
@@ -846,10 +909,12 @@ pub async fn calendar_exchange_o365_redirect<R: Runtime>(
 
 #[tauri::command]
 pub async fn calendar_disconnect_o365<R: Runtime>(app: AppHandle<R>) -> Result<(), String> {
+    let _lock = STATE_WRITE.lock().unwrap();
     let mut state = read_state(&app)?;
     state.token = None;
     state.pending_state = None;
     state.pending_verifier = None;
+    state.pending_redirect_uri = None;
     state.last_events = Vec::new();
     write_state(&app, &state)
 }
@@ -1057,6 +1122,22 @@ mod tests {
     }
 
     #[test]
+    fn managed_calendar_rejects_settings_changes() {
+        let state = StoredCalendarState {
+            deployment: Some(crate::deployment_config::CalendarDeployment {
+                source: crate::deployment_config::CalendarDeploymentSource::Machine,
+                mode: crate::deployment_config::DeploymentMode::Managed,
+            }),
+            ..Default::default()
+        };
+        let different = O365CalendarSettings {
+            tenant_id: "different-tenant".into(),
+            ..Default::default()
+        };
+        assert!(super::update_calendar_settings(state, different).is_err());
+    }
+
+    #[test]
     fn managed_calendar_client_change_clears_auth_state() {
         let state = StoredCalendarState {
             settings: O365CalendarSettings {
@@ -1083,6 +1164,7 @@ mod tests {
                 end: "2026-01-01T01:00:00".to_string(),
                 web_link: None,
             }],
+            deployment: None,
         };
         let deployed = O365CalendarSettings {
             tenant_id: "new-tenant".to_string(),

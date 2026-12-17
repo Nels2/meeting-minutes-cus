@@ -4,6 +4,7 @@ import { useState, useEffect } from 'react';
 import { listen } from '@tauri-apps/api/event';
 import { appDataDir } from '@tauri-apps/api/path';
 import { motion } from 'framer-motion';
+import { ImportMobileSummary } from '@/components/ImportMobileSummary';
 import { RecordingControls } from '@/components/RecordingControls';
 import { useSidebar } from '@/components/Sidebar/SidebarProvider';
 import { usePermissionCheck } from '@/hooks/usePermissionCheck';
@@ -302,6 +303,11 @@ export default function Home() {
         onDelete={deleteRecoverableMeeting}
         onLoadPreview={loadMeetingTranscripts}
       />
+      {!recordingState.isRecording && !isStopping && !isProcessing && !isSaving && (
+        <div className="flex justify-end border-b border-border px-4 py-2">
+          <ImportMobileSummary />
+        </div>
+      )}
       <div className="flex flex-1 overflow-hidden">
         <TranscriptPanel
           isProcessingStop={isProcessingStop}

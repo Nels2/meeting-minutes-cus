@@ -557,6 +557,10 @@ impl WhisperEngine {
             patience: 1.0
         });
 
+        if let Some(prompt) = crate::custom_words::whisper_prompt() {
+            params.set_initial_prompt(&prompt);
+        }
+
         // Configure with adaptive settings
         // If language is "auto" or None, use automatic language detection (pass None)
         // If language is "auto-translate", enable translation to English
@@ -674,6 +678,9 @@ impl WhisperEngine {
             beam_size: adaptive_config.beam_size as i32,
             patience: 1.0,
         });
+        if let Some(prompt) = crate::custom_words::whisper_prompt() {
+            params.set_initial_prompt(&prompt);
+        }
 
         let (language_code, should_translate) = match language.as_deref() {
             Some("auto") | None => (None, false),

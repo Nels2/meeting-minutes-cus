@@ -11,6 +11,7 @@ import { PreferenceSettings } from '@/components/PreferenceSettings';
 import { SummaryModelSettings } from '@/components/SummaryModelSettings';
 import { BetaSettings } from '@/components/BetaSettings';
 import { MeetingDetectionSettings } from '@/components/Settings/MeetingDetection';
+import { CustomWords } from '@/components/Settings/CustomWords';
 import { O365CalendarSettings } from '@/components/Settings/O365CalendarSettings';
 import { useConfig } from '@/contexts/ConfigContext';
 import { Tabs, TabsList, TabsTrigger, TabsContent } from '@/components/ui/tabs';
@@ -131,6 +132,7 @@ export default function SettingsPage() {
                 transcriptModelConfig={transcriptModelConfig}
                 setTranscriptModelConfig={setTranscriptModelConfig}
               />
+              <CustomWords />
             </TabsContent>
             <TabsContent value="summaryModels">
               <SummaryModelSettings />
